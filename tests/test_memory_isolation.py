@@ -40,9 +40,13 @@ def test_zero_plaintext_sqlite_on_disk_and_file_mode(tmp_path: Path) -> None:
         key_mode = stat.S_IMODE((tmp_path / "memory.key").stat().st_mode)
         assert key_mode == 0o600
 
-    # No stray plaintext SQLite / WAL / SHM / tmp files
+    # No stray plaintext SQLite / WAL / SHM / tmp files (only the 0-byte 0o600 flock lockfile)
     names = sorted(p.name for p in tmp_path.iterdir())
-    assert names == ["companion.mem.enc", "memory.key"]
+    assert names == ["companion.mem.enc", "companion.mem.enc.lock", "memory.key"]
+    lock_path = tmp_path / "companion.mem.enc.lock"
+    assert lock_path.stat().st_size == 0
+    if os.name == "posix":
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
 
     # Wrong key fails closed
     wrong_key = bytes([0xAA] * 32)
