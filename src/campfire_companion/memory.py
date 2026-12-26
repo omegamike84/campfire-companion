@@ -1,0 +1,663 @@
+"""AES-256-GCM encrypted in-memory SQLite FTS5 memory store (``.mem.enc``).
+
+Security & privacy properties:
+- Zero plaintext SQLite ever touches disk: SQLite runs strictly in-memory and is
+  persisted via ``serialize()`` -> ``AES-256-GCM`` -> atomic ``0o600`` write
+  (temp file + ``fsync`` + ``os.replace``).
+- Hybrid retrieval (BM25 + token overlap + strength decay + Jaccard dedupe)
+  requiring zero embedding API calls.
+- Strict isolation by ``channel_id`` (and optionally ``(channel_id, user_id)``).
+- Secret scrubbing BEFORE storage AND before view export.
+- Hard ~1200-char recall budget wrapped via ``wrap_untrusted_text``.
+- Idle ``sleep()`` consolidation (merges near-dupes, decays weak entries, prunes).
+"""
+
+from __future__ import annotations
+
+import base64
+import binascii
+import json
+import math
+import os
+import re
+import sqlite3
+import tempfile
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from cryptography.exceptions import InvalidTag
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
+from campfire_companion.gates import wrap_untrusted_text
+
+_MAGIC = b"CFMEM1\x00\x00"
+_NONCE_LEN = 12
+_KEY_LEN = 32
+MAX_RECALL_CHARS = 1200
+MAX_ENTRY_CHARS = 1000
+MAX_VIEW_RESPONSE_BYTES = 15_000
+_DECAY_HALF_LIFE_DAYS = 30.0
+_JACCARD_RECALL_THRESHOLD = 0.72
+_JACCARD_MERGE_THRESHOLD = 0.75
+
+# Secret scrubbing patterns (applied before storage AND before export)
+_PEM_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 _-]{2,64}-----.*?-----END [A-Z0-9 _-]{2,64}-----",
+    re.DOTALL,
+)
+_BEARER_TOKEN_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._\-+/=]{8,}", re.IGNORECASE)
+_SK_KEY_RE = re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b")
+_AIZA_KEY_RE = re.compile(r"\bAIza[0-9A-Za-z_\-]{16,}\b")
+_CFB_TOKEN_RE = re.compile(r"\bcfb_[0-9A-Za-z_\-]{12,}\b")
+_GH_TOKEN_RE = re.compile(r"\bgh[pousr]_[0-9A-Za-z]{16,}\b")
+_AKIA_KEY_RE = re.compile(r"\bAKIA[0-9A-Z]{16}\b")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}")
+_HEADER_API_KEY_RE = re.compile(
+    r"\b(x-(?:goog-)?api-key)(\s*[:=]\s*)(?:[\"']?)(?!\[REDACTED)([^\s\"',;&]+)(?:[\"']?)",
+    re.IGNORECASE,
+)
+_GENERIC_SECRET_KV_RE = re.compile(
+    r"\b(api[_-]?key|token|secret|password|passwd|auth[_-]?secret)"
+    r"(\s*[:=]\s*)(?:[\"']?)(?!\[REDACTED)([^\s\"',;&]{8,})(?:[\"']?)",
+    re.IGNORECASE,
+)
+_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{40,}\b")
+
+_TOKEN_RE = re.compile(r"[a-z0-9]+")
+_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "but",
+        "by",
+        "for",
+        "from",
+        "in",
+        "is",
+        "it",
+        "of",
+        "on",
+        "or",
+        "that",
+        "the",
+        "this",
+        "to",
+        "was",
+        "with",
+        "you",
+        "your",
+        "me",
+        "my",
+        "we",
+        "our",
+        "i",
+    }
+)
+
+
+class MemoryStoreError(RuntimeError):
+    """Raised when the encrypted memory store cannot be unlocked or persisted."""
+
+
+@dataclass(frozen=True, slots=True)
+class MemoryHit:
+    id: str
+    channel_id: str
+    user_id: str
+    content: str
+    score: float
+    strength: float
+    created_at: float
+
+
+def scrub_secrets(text: str) -> str:
+    """Redact API keys, tokens, JWTs, headers, PEM blocks, and long hex keys."""
+    cleaned = _PEM_BLOCK_RE.sub("[REDACTED_PEM]", text)
+    cleaned = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", cleaned)
+    cleaned = _SK_KEY_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _AIZA_KEY_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _CFB_TOKEN_RE.sub("[REDACTED_TOKEN]", cleaned)
+    cleaned = _GH_TOKEN_RE.sub("[REDACTED_TOKEN]", cleaned)
+    cleaned = _AKIA_KEY_RE.sub("[REDACTED_AWS_KEY]", cleaned)
+    cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
+    cleaned = _HEADER_API_KEY_RE.sub(r"\1\2[REDACTED_KEY]", cleaned)
+    cleaned = _GENERIC_SECRET_KV_RE.sub(r"\1\2[REDACTED_SECRET]", cleaned)
+    cleaned = _LONG_HEX_RE.sub("[REDACTED_HEX]", cleaned)
+    return cleaned
+
+
+def _tokenize(text: str) -> set[str]:
+    tokens = {t for t in _TOKEN_RE.findall(text.lower()) if len(t) >= 2 and t not in _STOPWORDS}
+    if not tokens:
+        tokens = set(_TOKEN_RE.findall(text.lower()))
+    return tokens
+
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    union = len(a | b)
+    return len(a & b) / union if union else 0.0
+
+
+def _build_fts_query(query: str) -> str:
+    tokens = sorted(_tokenize(query))[:12]
+    if not tokens:
+        return ""
+    # Strict alphanumeric terms quoted for safety against FTS5 operator injection.
+    return " OR ".join(f'"{t}"' for t in tokens if t.isalnum())
+
+
+def load_or_create_memory_key(path: str | Path, *, env_value: str | None = None) -> bytes:
+    """Load a 32-byte AES-256-GCM key from env (hex/base64) or a ``0o600`` key file."""
+    if env_value:
+        raw_str = env_value.strip()
+        try:
+            key = bytes.fromhex(raw_str)
+            if len(key) == _KEY_LEN:
+                return key
+        except ValueError:
+            pass
+        try:
+            key = base64.b64decode(raw_str, validate=True)
+            if len(key) == _KEY_LEN:
+                return key
+        except (ValueError, binascii.Error) as exc:
+            raise MemoryStoreError(
+                "Memory key env value must be 32 raw bytes in hex or base64"
+            ) from exc
+        raise MemoryStoreError("Memory key env value must be 32 raw bytes in hex or base64")
+
+    key_path = Path(path)
+    if key_path.exists():
+        raw = base64.b64decode(key_path.read_text(encoding="utf-8").strip(), validate=True)
+        if len(raw) != _KEY_LEN:
+            raise MemoryStoreError("Stored memory key has invalid length")
+        return raw
+
+    key = os.urandom(_KEY_LEN)
+    encoded = base64.b64encode(key).decode("ascii")
+    _atomic_write_private(key_path, encoded.encode("ascii"))
+    return key
+
+
+def _atomic_write_private(target: Path, data: bytes) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{target.name}.", suffix=".tmp", dir=target.parent)
+    tmp_path = Path(tmp_name)
+    try:
+        os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        if os.name == "posix":
+            os.chmod(target, 0o600)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+class EncryptedMemoryStore:
+    """In-memory SQLite FTS5 store persisted strictly as AES-256-GCM ``.mem.enc``."""
+
+    def __init__(self, path: str | Path, key: bytes) -> None:
+        if len(key) != _KEY_LEN:
+            raise MemoryStoreError("AES-256-GCM memory key must be exactly 32 bytes")
+        self.path = Path(path)
+        self._key = key
+        self._aesgcm = AESGCM(key)
+        self._conn = sqlite3.connect(":memory:")
+        self._conn.row_factory = sqlite3.Row
+        self._dirty = False
+
+        if self.path.exists():
+            self._load_encrypted()
+        else:
+            self._init_schema()
+
+    def _init_schema(self) -> None:
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS memories (
+                id TEXT PRIMARY KEY,
+                channel_id TEXT NOT NULL,
+                user_id TEXT NOT NULL,
+                content TEXT NOT NULL,
+                norm_tokens TEXT NOT NULL,
+                strength REAL NOT NULL DEFAULT 1.0,
+                access_count INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                updated_at REAL NOT NULL,
+                expires_at REAL
+            )
+            """
+        )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_channel_user ON memories (channel_id, user_id)"
+        )
+        self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_user ON memories (user_id)")
+        self._conn.execute(
+            """
+            CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                id UNINDEXED,
+                channel_id UNINDEXED,
+                user_id UNINDEXED,
+                content
+            )
+            """
+        )
+        self._conn.commit()
+
+    def _load_encrypted(self) -> None:
+        blob = self.path.read_bytes()
+        if len(blob) < len(_MAGIC) + _NONCE_LEN + 16 or not blob.startswith(_MAGIC):
+            raise MemoryStoreError("Encrypted memory file header is invalid or corrupted")
+        nonce = blob[len(_MAGIC) : len(_MAGIC) + _NONCE_LEN]
+        ciphertext = blob[len(_MAGIC) + _NONCE_LEN :]
+        try:
+            sqlite_bytes = self._aesgcm.decrypt(nonce, ciphertext, _MAGIC)
+        except InvalidTag as exc:
+            raise MemoryStoreError(
+                "Failed to decrypt memory store (wrong key or tampered file)"
+            ) from exc
+        self._conn.deserialize(sqlite_bytes)
+        self._init_schema()
+
+    def save(self) -> None:
+        """Commit in-memory SQLite state, encrypt with AES-256-GCM, and write atomically."""
+        self._conn.commit()
+        sqlite_bytes = self._conn.serialize()
+        nonce = os.urandom(_NONCE_LEN)
+        ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
+        _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
+        self._dirty = False
+
+    def close(self) -> None:
+        if self._dirty:
+            self.save()
+        self._conn.close()
+
+    def __enter__(self) -> EncryptedMemoryStore:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    def remember(
+        self,
+        *,
+        channel_id: str,
+        user_id: str,
+        content: str,
+        strength: float = 1.0,
+        ttl_seconds: float | None = None,
+        now: float | None = None,
+        persist: bool = True,
+    ) -> str:
+        """Scrub secrets and store a memory entry scoped to ``(channel_id, user_id)``."""
+        ts = time.time() if now is None else float(now)
+        scrubbed = scrub_secrets(str(content)).strip()[:MAX_ENTRY_CHARS]
+        if not scrubbed:
+            raise ValueError("Memory content cannot be empty")
+        tokens_str = " ".join(sorted(_tokenize(scrubbed)))
+        mem_id = str(uuid4())
+        bounded_strength = max(0.05, min(float(strength), 2.0))
+        expires_at = (ts + float(ttl_seconds)) if ttl_seconds is not None else None
+
+        self._conn.execute(
+            """
+            INSERT INTO memories
+                (id, channel_id, user_id, content, norm_tokens, strength, access_count,
+                 created_at, updated_at, expires_at)
+            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
+            """,
+            (
+                mem_id,
+                channel_id,
+                user_id,
+                scrubbed,
+                tokens_str,
+                bounded_strength,
+                ts,
+                ts,
+                expires_at,
+            ),
+        )
+        self._conn.execute(
+            "INSERT INTO memories_fts (id, channel_id, user_id, content) VALUES (?, ?, ?, ?)",
+            (mem_id, channel_id, user_id, scrubbed),
+        )
+        self._conn.commit()
+        self._dirty = True
+        if persist:
+            self.save()
+        return mem_id
+
+    def recall(
+        self,
+        query: str,
+        *,
+        channel_id: str,
+        user_id: str | None = None,
+        limit: int = 8,
+        now: float | None = None,
+    ) -> list[MemoryHit]:
+        """Hybrid BM25 + token overlap + strength decay + Jaccard dedupe (channel-isolated)."""
+        ts = time.time() if now is None else float(now)
+        q_tokens = _tokenize(query)
+        fts_query = _build_fts_query(query)
+        if not fts_query:
+            return []
+
+        if user_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT m.id, m.channel_id, m.user_id, m.content, m.norm_tokens,
+                       m.strength, m.created_at, m.updated_at,
+                       bm25(memories_fts) AS raw_bm25
+                FROM memories_fts
+                JOIN memories m ON m.id = memories_fts.id
+                WHERE memories_fts MATCH ?
+                  AND m.channel_id = ?
+                  AND (m.expires_at IS NULL OR m.expires_at > ?)
+                  AND m.user_id = ?
+                ORDER BY raw_bm25 ASC
+                LIMIT 40
+                """,
+                (fts_query, channel_id, ts, user_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT m.id, m.channel_id, m.user_id, m.content, m.norm_tokens,
+                       m.strength, m.created_at, m.updated_at,
+                       bm25(memories_fts) AS raw_bm25
+                FROM memories_fts
+                JOIN memories m ON m.id = memories_fts.id
+                WHERE memories_fts MATCH ?
+                  AND m.channel_id = ?
+                  AND (m.expires_at IS NULL OR m.expires_at > ?)
+                ORDER BY raw_bm25 ASC
+                LIMIT 40
+                """,
+                (fts_query, channel_id, ts),
+            ).fetchall()
+
+        scored: list[tuple[float, set[str], MemoryHit]] = []
+        for row in rows:
+            bm25_val = float(row["raw_bm25"])
+            # SQLite FTS5 bm25() returns negative scores (more negative = better match).
+            bm25_norm = 1.0 / (1.0 + math.exp(bm25_val * 0.5))
+            entry_tokens = (
+                set(str(row["norm_tokens"]).split())
+                if row["norm_tokens"]
+                else _tokenize(str(row["content"]))
+            )
+            overlap = len(q_tokens & entry_tokens) / max(1, len(q_tokens))
+            age_days = max(0.0, (ts - float(row["updated_at"])) / 86_400.0)
+            decay = math.exp(-age_days / _DECAY_HALF_LIFE_DAYS)
+            effective_strength = float(row["strength"]) * decay
+            score = (0.45 * bm25_norm) + (0.35 * overlap) + (0.20 * min(effective_strength, 1.5))
+            hit = MemoryHit(
+                id=str(row["id"]),
+                channel_id=str(row["channel_id"]),
+                user_id=str(row["user_id"]),
+                content=str(row["content"]),
+                score=round(score, 4),
+                strength=round(effective_strength, 4),
+                created_at=float(row["created_at"]),
+            )
+            scored.append((score, entry_tokens, hit))
+
+        scored.sort(key=lambda item: item[0], reverse=True)
+
+        selected: list[MemoryHit] = []
+        selected_tokens: list[set[str]] = []
+        for _score, tokens, hit in scored:
+            if any(_jaccard(tokens, prev) >= _JACCARD_RECALL_THRESHOLD for prev in selected_tokens):
+                continue
+            selected.append(hit)
+            selected_tokens.append(tokens)
+            if len(selected) >= max(1, limit):
+                break
+
+        if selected:
+            ids = [(h.id,) for h in selected]
+            self._conn.executemany(
+                "UPDATE memories SET access_count = access_count + 1 WHERE id = ?",
+                ids,
+            )
+            self._conn.commit()
+            self._dirty = True
+        return selected
+
+    def format_recall_context(
+        self,
+        query: str,
+        *,
+        channel_id: str,
+        user_id: str | None = None,
+        max_chars: int = MAX_RECALL_CHARS,
+        now: float | None = None,
+    ) -> str:
+        """Recall memories within a hard char budget wrapped strictly as untrusted data."""
+        hits = self.recall(query, channel_id=channel_id, user_id=user_id, now=now)
+        if not hits:
+            return ""
+        budget = max(128, int(max_chars))
+        # Account for untrusted wrapper tag overhead (~72 chars).
+        inner_budget = max(64, budget - 80)
+        lines: list[str] = []
+        used = 0
+        for hit in hits:
+            line = f"- {scrub_secrets(hit.content)}"
+            cost = len(line) + (1 if lines else 0)
+            if used + cost > inner_budget:
+                remaining = inner_budget - used - (1 if lines else 0)
+                if not lines and remaining > 16:
+                    lines.append(line[:remaining])
+                break
+            lines.append(line)
+            used += cost
+        if not lines:
+            return ""
+        wrapped = wrap_untrusted_text("recalled_memory", "\n".join(lines))
+        if len(wrapped) > budget:
+            excess = len(wrapped) - budget
+            trimmed_inner = "\n".join(lines)[:-excess].rstrip()
+            wrapped = wrap_untrusted_text("recalled_memory", trimmed_inner)
+        return wrapped
+
+    def sleep(
+        self,
+        *,
+        now: float | None = None,
+        decay_factor: float = 0.9,
+        min_strength: float = 0.15,
+        merge_threshold: float = _JACCARD_MERGE_THRESHOLD,
+        persist: bool = True,
+    ) -> dict[str, int]:
+        """Idle consolidation: prune expired/low-strength rows, merge near-dupes, decay."""
+        ts = time.time() if now is None else float(now)
+
+        # 1. Prune expired rows
+        expired_ids = [
+            str(r["id"])
+            for r in self._conn.execute(
+                "SELECT id FROM memories WHERE expires_at IS NOT NULL AND expires_at <= ?",
+                (ts,),
+            ).fetchall()
+        ]
+        pruned_expired = self._delete_ids(expired_ids)
+
+        # 2. Merge near-duplicate entries within the same (channel_id, user_id)
+        rows = self._conn.execute(
+            """
+            SELECT id, channel_id, user_id, norm_tokens, strength, updated_at
+            FROM memories
+            ORDER BY channel_id, user_id, strength DESC, updated_at DESC
+            """
+        ).fetchall()
+
+        kept_by_scope: dict[tuple[str, str], list[tuple[str, set[str], float]]] = {}
+        merge_delete_ids: list[str] = []
+        strength_boosts: dict[str, float] = {}
+        for row in rows:
+            scope = (str(row["channel_id"]), str(row["user_id"]))
+            mem_id = str(row["id"])
+            tokens = set(str(row["norm_tokens"]).split())
+            strength = float(row["strength"])
+            bucket = kept_by_scope.setdefault(scope, [])
+            merged = False
+            for idx, (keeper_id, keeper_tokens, keeper_strength) in enumerate(bucket):
+                if _jaccard(tokens, keeper_tokens) >= merge_threshold:
+                    new_strength = min(2.0, keeper_strength + min(0.25, strength * 0.25))
+                    bucket[idx] = (keeper_id, keeper_tokens, new_strength)
+                    strength_boosts[keeper_id] = new_strength
+                    merge_delete_ids.append(mem_id)
+                    merged = True
+                    break
+            if not merged:
+                bucket.append((mem_id, tokens, strength))
+
+        merged_count = self._delete_ids(merge_delete_ids)
+        for keeper_id, new_strength in strength_boosts.items():
+            self._conn.execute(
+                "UPDATE memories SET strength = ?, updated_at = ? WHERE id = ?",
+                (new_strength, ts, keeper_id),
+            )
+
+        # 3. Decay remaining entries and prune low-strength rows
+        bounded_decay = max(0.05, min(float(decay_factor), 1.0))
+        self._conn.execute(
+            "UPDATE memories SET strength = strength * ?",
+            (bounded_decay,),
+        )
+        weak_ids = [
+            str(r["id"])
+            for r in self._conn.execute(
+                "SELECT id FROM memories WHERE strength < ?",
+                (float(min_strength),),
+            ).fetchall()
+        ]
+        pruned_weak = self._delete_ids(weak_ids)
+
+        self._conn.commit()
+        self._dirty = True
+        if persist:
+            self.save()
+        return {
+            "pruned_expired": pruned_expired,
+            "merged": merged_count,
+            "pruned_weak": pruned_weak,
+        }
+
+    def view_user_memories(
+        self,
+        user_id: str,
+        *,
+        channel_id: str | None = None,
+        max_bytes: int = MAX_VIEW_RESPONSE_BYTES,
+    ) -> dict[str, Any]:
+        """Export scrubbed memories owned by ``user_id`` within the Wave 1 <= 16 KiB limit."""
+        if channel_id is not None:
+            rows = self._conn.execute(
+                """
+                SELECT id, channel_id, content, strength, created_at
+                FROM memories
+                WHERE user_id = ? AND channel_id = ?
+                ORDER BY updated_at DESC
+                """,
+                (user_id, channel_id),
+            ).fetchall()
+        else:
+            rows = self._conn.execute(
+                """
+                SELECT id, channel_id, content, strength, created_at
+                FROM memories
+                WHERE user_id = ?
+                ORDER BY updated_at DESC
+                """,
+                (user_id,),
+            ).fetchall()
+
+        entries: list[dict[str, Any]] = []
+        truncated = False
+        result: dict[str, Any] = {
+            "user_id": user_id,
+            "channel_id": channel_id,
+            "count": 0,
+            "truncated": False,
+            "memories": entries,
+        }
+        for row in rows:
+            candidate = {
+                "id": str(row["id"]),
+                "channel_id": str(row["channel_id"]),
+                "content": scrub_secrets(str(row["content"])),
+                "strength": round(float(row["strength"]), 3),
+                "created_at": float(row["created_at"]),
+            }
+            entries.append(candidate)
+            result["count"] = len(entries)
+            encoded = json.dumps(result, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+            if len(encoded) > max_bytes:
+                entries.pop()
+                truncated = True
+                break
+        result["count"] = len(entries)
+        result["truncated"] = truncated
+        return result
+
+    def forget_user_memories(
+        self,
+        user_id: str,
+        *,
+        channel_id: str | None = None,
+        persist: bool = True,
+    ) -> int:
+        """Delete memories belonging to ``user_id`` (optionally scoped to one channel)."""
+        if channel_id is not None:
+            raw_rows = self._conn.execute(
+                "SELECT id FROM memories WHERE user_id = ? AND channel_id = ?",
+                (user_id, channel_id),
+            ).fetchall()
+        else:
+            raw_rows = self._conn.execute(
+                "SELECT id FROM memories WHERE user_id = ?",
+                (user_id,),
+            ).fetchall()
+        ids = [str(r["id"]) for r in raw_rows]
+        deleted = self._delete_ids(ids)
+        self._conn.commit()
+        if deleted:
+            self._dirty = True
+            if persist:
+                self.save()
+        return deleted
+
+    def purge_banned_user(self, user_id: str, *, persist: bool = True) -> int:
+        """Purge ALL memories for a banned user across every channel."""
+        return self.forget_user_memories(user_id, channel_id=None, persist=persist)
+
+    def _delete_ids(self, ids: list[str]) -> int:
+        if not ids:
+            return 0
+        id_tuples = [(mid,) for mid in ids]
+        self._conn.executemany("DELETE FROM memories_fts WHERE id = ?", id_tuples)
+        self._conn.executemany("DELETE FROM memories WHERE id = ?", id_tuples)
+        return len(ids)
+
+    def count(self) -> int:
+        row = self._conn.execute("SELECT COUNT(*) AS c FROM memories").fetchone()
+        return int(row["c"]) if row is not None else 0

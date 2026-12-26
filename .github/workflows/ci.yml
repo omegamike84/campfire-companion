@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+
+jobs:
+  companion:
+    name: Companion Sidecar (Python 3.12 / OpenSSL 3.5+)
+    runs-on: ubuntu-latest
+    container:
+      image: python:3.12-slim-trixie
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: companion
+      - uses: actions/checkout@v4
+        with:
+          repository: omegamike84/campfire-sdk
+          ref: dev
+          path: campfire-sdk
+      - name: Install SDK, companion, and test dependencies
+        working-directory: companion
+        run: pip install --no-cache-dir "../campfire-sdk/python" "." pytest pytest-asyncio ruff
+      - name: Lint companion source and tests
+        working-directory: companion
+        run: ruff check src tests
+      - name: Run companion test suite
+        working-directory: companion
+        env:
+          PYTHONPATH: src:../campfire-sdk/python/src
+        run: pytest -v tests
