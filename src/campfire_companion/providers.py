@@ -8,6 +8,7 @@ Zero heavy vendor SDKs: uses ``httpx`` directly with:
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from collections.abc import Iterable
@@ -19,7 +20,11 @@ import httpcore
 import httpx
 from httpcore._backends.auto import AutoBackend
 
-from campfire_companion.ssrf import DnsResolver, SsrfValidationError, validate_and_resolve_endpoint
+from campfire_companion.ssrf import (
+    DnsResolver,
+    SsrfValidationError,
+    async_validate_and_resolve_endpoint,
+)
 
 ProviderKind = Literal[
     "gemini",
@@ -49,6 +54,7 @@ _ANTHROPIC_VERSION = "2023-06-01"
 _DEFAULT_TIMEOUT = 30.0
 _HANDSHAKE_TIMEOUT = 8.0
 _MAX_REPLY_CHARS = 16_000
+MAX_RESPONSE_BYTES = 1_048_576  # 1 MiB hard cap on LLM HTTP responses
 
 _BEARER_RE = re.compile(r"(Bearer(?:\s+|%20|\+))[A-Za-z0-9._\-+/=%~]+", re.IGNORECASE)
 _HEADER_OR_PARAM_KEY_RE = re.compile(
@@ -284,7 +290,21 @@ class _PinnedDnsTransport(httpx.AsyncHTTPTransport):
         )
 
 
-def _check_ssrf(
+@dataclass(frozen=True, slots=True)
+class _CappedResponse:
+    status_code: int
+    content: bytes
+    encoding: str = "utf-8"
+
+    @property
+    def text(self) -> str:
+        return self.content.decode(self.encoding or "utf-8", errors="replace")
+
+    def json(self) -> Any:
+        return json.loads(self.content.decode(self.encoding or "utf-8"))
+
+
+async def _check_ssrf(
     url: str,
     cfg: ProviderConfig,
     *,
@@ -292,7 +312,7 @@ def _check_ssrf(
     dns_resolver: DnsResolver | None,
 ) -> tuple[str, tuple[str, ...]]:
     try:
-        return validate_and_resolve_endpoint(
+        return await async_validate_and_resolve_endpoint(
             url,
             provider_kind=cfg.provider_kind,
             allow_local_endpoint=cfg.allow_local_endpoint,
@@ -306,6 +326,29 @@ def _check_ssrf(
         ) from exc
 
 
+async def _read_stream_capped(resp: httpx.Response, *, max_bytes: int) -> bytes:
+    """Read an httpx streaming response up to ``max_bytes``, aborting early if exceeded."""
+    content_length = resp.headers.get("content-length")
+    if content_length is not None:
+        try:
+            declared = int(content_length.strip())
+        except ValueError:
+            declared = -1
+        if declared > max_bytes:
+            raise ProviderError(
+                f"Provider response exceeded maximum allowed size ({max_bytes} bytes)"
+            )
+
+    buf = bytearray()
+    async for chunk in resp.aiter_bytes():
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ProviderError(
+                f"Provider response exceeded maximum allowed size ({max_bytes} bytes)"
+            )
+    return bytes(buf)
+
+
 async def _send_validated_request(
     *,
     method: str,
@@ -317,26 +360,44 @@ async def _send_validated_request(
     transport: httpx.AsyncBaseTransport | None = None,
     resolve_dns: bool = True,
     dns_resolver: DnsResolver | None = None,
-) -> httpx.Response:
-    safe_url, resolved_ips = _check_ssrf(
+    read_body: bool = True,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+) -> _CappedResponse:
+    safe_url, resolved_ips = await _check_ssrf(
         url, cfg, resolve_dns=resolve_dns, dns_resolver=dns_resolver
     )
     active_transport = transport
+    owns_transport = False
     if active_transport is None and resolved_ips:
         hostname = urlsplit(safe_url).hostname or ""
         active_transport = _PinnedDnsTransport(hostname, resolved_ips)
-    async with httpx.AsyncClient(
-        timeout=timeout,
-        follow_redirects=False,
-        transport=active_transport,
-        trust_env=False,
-    ) as client:
-        resp = await client.request(method, safe_url, headers=headers, json=json_body)
-    if 300 <= resp.status_code < 400:
-        raise ProviderError(
-            f"Provider redirected (HTTP {resp.status_code}); redirects are disabled for SSRF safety"
-        )
-    return resp
+        owns_transport = True
+    try:
+        async with (
+            httpx.AsyncClient(
+                timeout=timeout,
+                follow_redirects=False,
+                transport=active_transport,
+                trust_env=False,
+            ) as client,
+            client.stream(method, safe_url, headers=headers, json=json_body) as resp,
+        ):
+            if 300 <= resp.status_code < 400:
+                raise ProviderError(
+                    f"Provider redirected (HTTP {resp.status_code}); "
+                    "redirects are disabled for SSRF safety"
+                )
+            content = (
+                await _read_stream_capped(resp, max_bytes=max_response_bytes) if read_body else b""
+            )
+            return _CappedResponse(
+                status_code=resp.status_code,
+                content=content,
+                encoding=resp.encoding or "utf-8",
+            )
+    finally:
+        if owns_transport and active_transport is not None:
+            await active_transport.aclose()
 
 
 def _safe_int(val: Any) -> int:
@@ -522,7 +583,7 @@ async def generate_reply(
 
     try:
         data = resp.json()
-    except ValueError as exc:
+    except (ValueError, UnicodeDecodeError) as exc:
         raise ProviderError("Provider returned invalid JSON") from exc
     if not isinstance(data, dict):
         raise ProviderError("Provider returned non-object JSON payload")
@@ -560,6 +621,7 @@ async def test_handshake(
             transport=transport,
             resolve_dns=resolve_dns,
             dns_resolver=dns_resolver,
+            read_body=False,
         )
         elapsed_ms = round((time.monotonic() - started) * 1000.0, 2)
         if 200 <= resp.status_code < 300:

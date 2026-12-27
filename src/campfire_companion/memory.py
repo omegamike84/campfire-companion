@@ -16,17 +16,25 @@ from __future__ import annotations
 
 import base64
 import binascii
+import contextlib
 import json
 import math
 import os
 import re
 import sqlite3
 import tempfile
+import threading
 import time
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None  # type: ignore[assignment]
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -39,6 +47,7 @@ _KEY_LEN = 32
 MAX_RECALL_CHARS = 1200
 MAX_ENTRY_CHARS = 1000
 MAX_VIEW_RESPONSE_BYTES = 15_000
+MAX_TOTAL_MEMORIES = 10_000
 _DECAY_HALF_LIFE_DAYS = 30.0
 _JACCARD_RECALL_THRESHOLD = 0.72
 _JACCARD_MERGE_THRESHOLD = 0.75
@@ -65,6 +74,88 @@ _GENERIC_SECRET_KV_RE = re.compile(
     re.IGNORECASE,
 )
 _LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{40,}\b")
+
+# 43-char base64url reset tokens (e.g. Python ``secrets.token_urlsafe(32)``).
+# - Labeled/path rule: any 43-char base64url token after ``reset-password/<domain>/`` or
+#   ``reset[_-]?token[:=/]`` is always redacted.
+# - Unlabeled rule: requires exact length 43, mixed lowercase + uppercase + digit, and
+#   >= 16 distinct characters so normal identifiers, UUIDs (36 chars), and prose never match.
+_LABELED_RESET_TOKEN_RE = re.compile(
+    r"((?:reset[-_]?password/[^/\s]+/|reset[-_]?token\s*[:=]\s*))"
+    r"([A-Za-z0-9_\-]{43})(?![A-Za-z0-9_\-])",
+    re.IGNORECASE,
+)
+_B64URL_43_RE = re.compile(r"(?<![A-Za-z0-9_\-])([A-Za-z0-9_\-]{43})(?![A-Za-z0-9_\-])")
+
+# BIP-39 recovery mnemonic scrubbing heuristic (24-word & labeled 12-word phrases):
+# - Labeled rule: any 24-word or 12-word sequence of lowercase ASCII words (3..8 chars)
+#   immediately following a recovery/seed/mnemonic/backup/bip39 label is redacted (even if
+#   words repeat, e.g. the all-``abandon`` test vector).
+# - Unlabeled rule: a maximal contiguous run of EXACTLY 24 whitespace-separated lowercase
+#   ASCII words (3..8 chars, no internal punctuation/digits/uppercase) with >= 20 distinct
+#   words and ZERO words from ``_NON_BIP39_PROSE_WORDS`` (common English function words
+#   confirmed absent from the official BIP-39 English wordlist) is redacted.
+#   Unlabeled 12-word sequences are intentionally NOT redacted to avoid false positives
+#   on terse lowercase English phrases.
+_BIP39_LABEL_RE = re.compile(
+    r"(\b(?:bip[- ]?39|recovery|mnemonic|seed|backup)"
+    r"(?:\s+(?:phrase|words|key|seed|mnemonic)){0,2}"
+    r"\s*(?:is|=|:|-)?\s*[\"'`]?)"
+    r"((?:[a-z]{3,8}\s+){23}[a-z]{3,8}|(?:[a-z]{3,8}\s+){11}[a-z]{3,8})"
+    r"(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_BIP39_WORD_RUN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])([a-z]{3,8}(?:\s+[a-z]{3,8}){23})(?![A-Za-z0-9_])"
+)
+_BIP39_MIN_UNIQUE_24 = 20
+_NON_BIP39_PROSE_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "are",
+        "was",
+        "were",
+        "been",
+        "being",
+        "has",
+        "had",
+        "did",
+        "does",
+        "not",
+        "but",
+        "from",
+        "with",
+        "into",
+        "very",
+        "some",
+        "many",
+        "much",
+        "most",
+        "could",
+        "should",
+        "would",
+        "might",
+        "must",
+        "shall",
+        "because",
+        "during",
+        "between",
+        "through",
+        "every",
+        "those",
+        "these",
+        "your",
+        "their",
+        "them",
+        "its",
+        "our",
+        "his",
+        "her",
+        "him",
+        "she",
+    }
+)
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _STOPWORDS: frozenset[str] = frozenset(
@@ -118,8 +209,44 @@ class MemoryHit:
     created_at: float
 
 
+def _looks_like_reset_token(candidate: str) -> bool:
+    has_lower = any("a" <= ch <= "z" for ch in candidate)
+    has_upper = any("A" <= ch <= "Z" for ch in candidate)
+    has_digit = any("0" <= ch <= "9" for ch in candidate)
+    return has_lower and has_upper and has_digit and len(set(candidate)) >= 16
+
+
+def _redact_unlabeled_reset_token(match: re.Match[str]) -> str:
+    token = match.group(1)
+    if _looks_like_reset_token(token):
+        return "[REDACTED_TOKEN]"
+    return token
+
+
+def _redact_labeled_mnemonic(match: re.Match[str]) -> str:
+    phrase = match.group(2)
+    words = phrase.split()
+    # Keep label intact; require lowercase words so normal capitalized prose
+    # following "backup" (e.g. "backup Server Notes ...") isn't redacted.
+    if not all(w.islower() and w.isascii() for w in words):
+        return match.group(0)
+    return f"{match.group(1)}[REDACTED_MNEMONIC]"
+
+
+def _redact_unlabeled_mnemonic(match: re.Match[str]) -> str:
+    phrase = match.group(1)
+    words = phrase.split()
+    if len(words) != 24:
+        return phrase
+    if len(set(words)) < _BIP39_MIN_UNIQUE_24:
+        return phrase
+    if any(word in _NON_BIP39_PROSE_WORDS for word in words):
+        return phrase
+    return "[REDACTED_MNEMONIC]"
+
+
 def scrub_secrets(text: str) -> str:
-    """Redact API keys, tokens, JWTs, headers, PEM blocks, and long hex keys."""
+    """Redact API keys, tokens, reset tokens, JWTs, BIP-39 mnemonics, headers, PEMs, and hex."""
     cleaned = _PEM_BLOCK_RE.sub("[REDACTED_PEM]", text)
     cleaned = _BEARER_TOKEN_RE.sub("Bearer [REDACTED]", cleaned)
     cleaned = _SK_KEY_RE.sub("[REDACTED_KEY]", cleaned)
@@ -130,7 +257,11 @@ def scrub_secrets(text: str) -> str:
     cleaned = _JWT_RE.sub("[REDACTED_JWT]", cleaned)
     cleaned = _HEADER_API_KEY_RE.sub(r"\1\2[REDACTED_KEY]", cleaned)
     cleaned = _GENERIC_SECRET_KV_RE.sub(r"\1\2[REDACTED_SECRET]", cleaned)
+    cleaned = _LABELED_RESET_TOKEN_RE.sub(r"\1[REDACTED_TOKEN]", cleaned)
+    cleaned = _B64URL_43_RE.sub(_redact_unlabeled_reset_token, cleaned)
     cleaned = _LONG_HEX_RE.sub("[REDACTED_HEX]", cleaned)
+    cleaned = _BIP39_LABEL_RE.sub(_redact_labeled_mnemonic, cleaned)
+    cleaned = _BIP39_WORD_RUN_RE.sub(_redact_unlabeled_mnemonic, cleaned)
     return cleaned
 
 
@@ -210,20 +341,65 @@ def _atomic_write_private(target: Path, data: bytes) -> None:
 class EncryptedMemoryStore:
     """In-memory SQLite FTS5 store persisted strictly as AES-256-GCM ``.mem.enc``."""
 
-    def __init__(self, path: str | Path, key: bytes) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        key: bytes,
+        *,
+        max_total_memories: int | None = None,
+    ) -> None:
         if len(key) != _KEY_LEN:
             raise MemoryStoreError("AES-256-GCM memory key must be exactly 32 bytes")
         self.path = Path(path)
+        self._lock_path = self.path.with_name(f"{self.path.name}.lock")
         self._key = key
         self._aesgcm = AESGCM(key)
+        self._max_total_memories = (
+            int(max_total_memories) if max_total_memories is not None else MAX_TOTAL_MEMORIES
+        )
+        self._state_lock = threading.RLock()
+        self._io_lock = threading.Lock()
         self._conn = sqlite3.connect(":memory:")
         self._conn.row_factory = sqlite3.Row
         self._dirty = False
+        self._generation = 0
+        self._persisted_generation = 0
 
         if self.path.exists():
             self._load_encrypted()
         else:
             self._init_schema()
+
+    @property
+    def is_dirty(self) -> bool:
+        with self._state_lock:
+            return self._dirty
+
+    @contextlib.contextmanager
+    def _file_lock(self, *, exclusive: bool) -> Iterator[None]:
+        """Acquire a POSIX ``flock`` on ``<path>.lock`` around encrypted file reads/writes."""
+        if fcntl is None:
+            yield
+            return
+        self._lock_path.parent.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_RDWR
+        fd = os.open(self._lock_path, flags, 0o600)
+        try:
+            if os.name == "posix":
+                with contextlib.suppress(OSError):
+                    os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
+
+    def _mark_dirty(self) -> None:
+        with self._state_lock:
+            self._dirty = True
+            self._generation += 1
 
     def _init_schema(self) -> None:
         self._conn.execute(
@@ -259,7 +435,8 @@ class EncryptedMemoryStore:
         self._conn.commit()
 
     def _load_encrypted(self) -> None:
-        blob = self.path.read_bytes()
+        with self._file_lock(exclusive=False):
+            blob = self.path.read_bytes()
         if len(blob) < len(_MAGIC) + _NONCE_LEN + 16 or not blob.startswith(_MAGIC):
             raise MemoryStoreError("Encrypted memory file header is invalid or corrupted")
         nonce = blob[len(_MAGIC) : len(_MAGIC) + _NONCE_LEN]
@@ -273,17 +450,44 @@ class EncryptedMemoryStore:
         self._conn.deserialize(sqlite_bytes)
         self._init_schema()
 
+    def _snapshot_bytes(self) -> tuple[int, bytes]:
+        with self._state_lock:
+            self._conn.commit()
+            return self._generation, self._conn.serialize()
+
+    def _write_encrypted_snapshot(self, generation: int, sqlite_bytes: bytes) -> None:
+        with self._io_lock:
+            if generation < self._persisted_generation:
+                return
+            nonce = os.urandom(_NONCE_LEN)
+            ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
+            with self._file_lock(exclusive=True):
+                _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
+            with self._state_lock:
+                if generation > self._persisted_generation:
+                    self._persisted_generation = generation
+                if self._persisted_generation >= self._generation:
+                    self._dirty = False
+
     def save(self) -> None:
         """Commit in-memory SQLite state, encrypt with AES-256-GCM, and write atomically."""
-        self._conn.commit()
-        sqlite_bytes = self._conn.serialize()
-        nonce = os.urandom(_NONCE_LEN)
-        ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
-        _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
-        self._dirty = False
+        generation, sqlite_bytes = self._snapshot_bytes()
+        self._write_encrypted_snapshot(generation, sqlite_bytes)
+
+    async def save_async(self) -> None:
+        """Snapshot on the calling thread and persist encrypted bytes via ``asyncio.to_thread``."""
+        import asyncio
+
+        generation, sqlite_bytes = self._snapshot_bytes()
+        await asyncio.to_thread(self._write_encrypted_snapshot, generation, sqlite_bytes)
+
+    def flush(self) -> None:
+        """Synchronously persist pending changes if the store is dirty."""
+        if self.is_dirty:
+            self.save()
 
     def close(self) -> None:
-        if self._dirty:
+        if self.is_dirty:
             self.save()
         self._conn.close()
 
@@ -337,11 +541,30 @@ class EncryptedMemoryStore:
             "INSERT INTO memories_fts (id, channel_id, user_id, content) VALUES (?, ?, ?, ?)",
             (mem_id, channel_id, user_id, scrubbed),
         )
+        self._enforce_memory_cap()
         self._conn.commit()
-        self._dirty = True
+        self._mark_dirty()
         if persist:
             self.save()
         return mem_id
+
+    def _enforce_memory_cap(self) -> int:
+        """Deterministically evict oldest entries when exceeding ``_max_total_memories``."""
+        cap = max(1, self._max_total_memories)
+        total = self.count()
+        excess = total - cap
+        if excess <= 0:
+            return 0
+        evict_rows = self._conn.execute(
+            """
+            SELECT id FROM memories
+            ORDER BY created_at ASC, rowid ASC
+            LIMIT ?
+            """,
+            (excess,),
+        ).fetchall()
+        evict_ids = [str(r["id"]) for r in evict_rows]
+        return self._delete_ids(evict_ids)
 
     def recall(
         self,
@@ -438,7 +661,7 @@ class EncryptedMemoryStore:
                 ids,
             )
             self._conn.commit()
-            self._dirty = True
+            self._mark_dirty()
         return selected
 
     def format_recall_context(
@@ -553,7 +776,7 @@ class EncryptedMemoryStore:
         pruned_weak = self._delete_ids(weak_ids)
 
         self._conn.commit()
-        self._dirty = True
+        self._mark_dirty()
         if persist:
             self.save()
         return {
@@ -641,7 +864,7 @@ class EncryptedMemoryStore:
         deleted = self._delete_ids(ids)
         self._conn.commit()
         if deleted:
-            self._dirty = True
+            self._mark_dirty()
             if persist:
                 self.save()
         return deleted

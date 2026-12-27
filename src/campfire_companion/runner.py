@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import json
 import logging
 import re
@@ -35,11 +36,17 @@ logger = logging.getLogger("campfire_companion.runner")
 DEFAULT_CONFIG_POLL_SECONDS = 30.0
 DEFAULT_MEMORY_POLL_SECONDS = 15.0
 DEFAULT_SLEEP_INTERVAL_SECONDS = 3600.0
+DEFAULT_MEMORY_SAVE_DEBOUNCE_SECONDS = 2.0
+MAX_CONCURRENT_PROMPTS = 4
 _MAX_PENDING_REMINDERS = 32
 _MAX_MEMORY_FULFILL_BYTES = 16_384
 _MAX_FULFILLED_REQUEST_IDS = 1024
 _MIN_USAGE_DELTA = 1
 _MAX_USAGE_DELTA = 1_000_000
+
+_PENDING_PROMPT_TASKS: contextvars.ContextVar[list[asyncio.Task[None]] | None] = (
+    contextvars.ContextVar("campfire_companion_pending_prompt_tasks", default=None)
+)
 
 
 @dataclass(slots=True)
@@ -162,6 +169,8 @@ class CompanionRunner:
         config_poll_seconds: float = DEFAULT_CONFIG_POLL_SECONDS,
         memory_poll_seconds: float = DEFAULT_MEMORY_POLL_SECONDS,
         sleep_interval_seconds: float = DEFAULT_SLEEP_INTERVAL_SECONDS,
+        memory_save_debounce_seconds: float = DEFAULT_MEMORY_SAVE_DEBOUNCE_SECONDS,
+        max_concurrent_prompts: int = MAX_CONCURRENT_PROMPTS,
         initial_config: CompanionRuntimeConfig | None = None,
         guardrails: Guardrails | None = None,
     ) -> None:
@@ -175,6 +184,8 @@ class CompanionRunner:
         self.config_poll_seconds = max(1.0, float(config_poll_seconds))
         self.memory_poll_seconds = max(1.0, float(memory_poll_seconds))
         self.sleep_interval_seconds = max(10.0, float(sleep_interval_seconds))
+        self.memory_save_debounce_seconds = max(0.0, float(memory_save_debounce_seconds))
+        self.max_concurrent_prompts = max(1, int(max_concurrent_prompts))
         self.config = initial_config or CompanionRuntimeConfig()
         self.guardrails = guardrails or Guardrails(
             bot_username=self.bot_username,
@@ -189,6 +200,11 @@ class CompanionRunner:
         self._register_handlers()
         self._stop_event = asyncio.Event()
         self._reminder_tasks: set[asyncio.Task[None]] = set()
+        self._prompt_tasks: set[asyncio.Task[None]] = set()
+        self._prompt_semaphore = asyncio.Semaphore(self.max_concurrent_prompts)
+        self._channel_locks: dict[str, asyncio.Lock] = {}
+        self._channel_lock_refs: dict[str, int] = {}
+        self._save_task: asyncio.Task[None] | None = None
         self._inflight_request_ids: set[str] = set()
         self._fulfilled_request_ids: set[str] = set()
         self._fulfilled_request_order: deque[str] = deque(maxlen=_MAX_FULFILLED_REQUEST_IDS)
@@ -217,7 +233,7 @@ class CompanionRunner:
             if not prompt:
                 await ctx.reply("Please provide a question after /ask.", quote=True)
                 return
-            await self._process_prompt(
+            self._schedule_prompt(
                 ctx=ctx,
                 user_id=inv.author_id,
                 prompt=prompt,
@@ -256,7 +272,7 @@ class CompanionRunner:
             body = msg.envelope.body.strip()
             if not body:
                 return
-            await self._process_prompt(
+            self._schedule_prompt(
                 ctx=ctx,
                 user_id=msg.author_id,
                 prompt=body,
@@ -360,10 +376,14 @@ class CompanionRunner:
                     self.memory.view_user_memories(user_id, max_bytes=MAX_VIEW_RESPONSE_BYTES)
                 )
             elif action == "forget":
-                deleted = self.memory.forget_user_memories(user_id, channel_id=None)
+                deleted = self.memory.forget_user_memories(user_id, channel_id=None, persist=False)
+                if deleted:
+                    await self.memory.save_async()
                 response_json = {"user_id": user_id, "deleted": deleted, "action": "forget"}
             elif action == "ban_purge":
-                deleted = self.memory.purge_banned_user(user_id)
+                deleted = self.memory.purge_banned_user(user_id, persist=False)
+                if deleted:
+                    await self.memory.save_async()
                 response_json = {"user_id": user_id, "deleted": deleted, "action": "ban_purge"}
             else:
                 logger.warning("Ignoring unknown memory request action: %s", action)
@@ -383,8 +403,110 @@ class CompanionRunner:
     # Event Dispatch (WS + E2EE messages)
     # ------------------------------------------------------------------
 
-    async def handle_event(self, event: dict[str, Any]) -> None:
-        """Handle both Wave 1 AI memory WS events and standard CampfireBot events."""
+    def _schedule_memory_save(self) -> None:
+        if self._stop_event.is_set():
+            return
+        if self._save_task is not None and not self._save_task.done():
+            return
+        self._save_task = asyncio.create_task(self._debounced_memory_save())
+
+    async def _debounced_memory_save(self) -> None:
+        try:
+            while self.memory.is_dirty and not self._stop_event.is_set():
+                await asyncio.sleep(self.memory_save_debounce_seconds)
+                if self._stop_event.is_set():
+                    break
+                if self.memory.is_dirty:
+                    await self.memory.save_async()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning("Debounced memory save failed: %s", type(exc).__name__)
+        finally:
+            if self._save_task is asyncio.current_task():
+                self._save_task = None
+
+    @contextlib.asynccontextmanager
+    async def _acquire_channel_lock(self, channel_id: str):
+        lock = self._channel_locks.get(channel_id)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._channel_locks[channel_id] = lock
+            self._channel_lock_refs[channel_id] = 0
+        self._channel_lock_refs[channel_id] = self._channel_lock_refs.get(channel_id, 0) + 1
+        try:
+            async with lock:
+                yield
+        finally:
+            remaining = self._channel_lock_refs.get(channel_id, 1) - 1
+            if remaining <= 0:
+                self._channel_lock_refs.pop(channel_id, None)
+                self._channel_locks.pop(channel_id, None)
+            else:
+                self._channel_lock_refs[channel_id] = remaining
+
+    def _schedule_prompt(
+        self,
+        *,
+        ctx: BotContext,
+        user_id: str,
+        prompt: str,
+        is_command: bool,
+        remember_input: bool,
+    ) -> asyncio.Task[None]:
+        task = asyncio.create_task(
+            self._run_prompt_bounded(
+                ctx=ctx,
+                user_id=user_id,
+                prompt=prompt,
+                is_command=is_command,
+                remember_input=remember_input,
+            )
+        )
+        self._prompt_tasks.add(task)
+        task.add_done_callback(self._prompt_tasks.discard)
+        pending = _PENDING_PROMPT_TASKS.get()
+        if pending is not None:
+            pending.append(task)
+        return task
+
+    async def _run_prompt_bounded(
+        self,
+        *,
+        ctx: BotContext,
+        user_id: str,
+        prompt: str,
+        is_command: bool,
+        remember_input: bool,
+    ) -> None:
+        """Acquire per-channel lock BEFORE global semaphore to avoid head-of-line starvation."""
+        try:
+            async with self._acquire_channel_lock(ctx.channel_id), self._prompt_semaphore:
+                if self._stop_event.is_set():
+                    return
+                await self._process_prompt(
+                    ctx=ctx,
+                    user_id=user_id,
+                    prompt=prompt,
+                    is_command=is_command,
+                    remember_input=remember_input,
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.warning(
+                "Prompt task failed for channel %s: %s",
+                ctx.channel_id,
+                type(exc).__name__,
+            )
+
+    async def handle_event(self, event: dict[str, Any], *, wait_for_prompts: bool = True) -> None:
+        """Handle both Wave 1 AI memory WS events and standard CampfireBot events.
+
+        When ``wait_for_prompts=False`` (used by the ``listen_ws()`` loop), LLM prompt
+        execution runs on bounded background tasks (``Semaphore(4)`` + per-channel lock)
+        so the WebSocket reader never blocks and cannot trigger ``1008 Slow consumer``.
+        """
         event_type = event.get("type")
         payload = event.get("payload")
         if event_type in ("ai_memory_request", "ai_memory_forget", "ai_memory_purge"):
@@ -402,7 +524,18 @@ class CompanionRunner:
                 await self._fulfill_memory_event(request_id=req_id, action=action, user_id=user_id)
             return
 
-        await self.bot.handle_event(event)
+        if not wait_for_prompts:
+            await self.bot.handle_event(event)
+            return
+
+        spawned: list[asyncio.Task[None]] = []
+        token = _PENDING_PROMPT_TASKS.set(spawned)
+        try:
+            await self.bot.handle_event(event)
+        finally:
+            _PENDING_PROMPT_TASKS.reset(token)
+        if spawned:
+            await asyncio.gather(*spawned)
 
     async def _process_prompt(
         self,
@@ -432,12 +565,17 @@ class CompanionRunner:
         cleaned_prompt = scrub_secrets(cleaned_prompt)
 
         if remember_input and self.config.memory_enabled:
-            with contextlib.suppress(ValueError):
+            try:
                 self.memory.remember(
                     channel_id=ctx.channel_id,
                     user_id=user_id,
                     content=cleaned_prompt,
+                    persist=False,
                 )
+            except ValueError:
+                pass
+            else:
+                self._schedule_memory_save()
 
         # Build deterministic 3-Gate system prompt + isolated untrusted recall context
         three_gate = build_system_prompt(
@@ -586,7 +724,8 @@ class CompanionRunner:
                 return
             except TimeoutError:
                 try:
-                    stats = self.memory.sleep()
+                    stats = self.memory.sleep(persist=False)
+                    await self.memory.save_async()
                     logger.info("Memory sleep consolidation: %s", stats)
                 except Exception as exc:
                     logger.warning("Memory sleep error: %s", type(exc).__name__)
@@ -618,10 +757,19 @@ class CompanionRunner:
                     break
                 if event.get("type") == "auth_ok":
                     continue
-                await self.handle_event(event)
+                await self.handle_event(event, wait_for_prompts=False)
         finally:
             self.stop()
-            for task in (*tasks, *list(self._reminder_tasks)):
+            pending_tasks = [
+                *tasks,
+                *list(self._reminder_tasks),
+                *list(self._prompt_tasks),
+            ]
+            if self._save_task is not None and not self._save_task.done():
+                pending_tasks.append(self._save_task)
+            for task in pending_tasks:
                 task.cancel()
-            await asyncio.gather(*tasks, *list(self._reminder_tasks), return_exceptions=True)
-            self.memory.save()
+            await asyncio.gather(*pending_tasks, return_exceptions=True)
+            self._save_task = None
+            if self.memory.is_dirty:
+                await self.memory.save_async()
