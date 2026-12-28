@@ -23,10 +23,12 @@ import base64
 import binascii
 import contextlib
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
+import stat
 import struct
 import tempfile
 import threading
@@ -46,6 +48,8 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from campfire_companion.gates import wrap_untrusted_text
+
+logger = logging.getLogger("campfire_companion.memory")
 
 _MAGIC = b"CFMEM1\x00\x00"
 _WAL_MAGIC = b"CFWAL1\x00\x00"
@@ -320,6 +324,14 @@ def load_or_create_memory_key(path: str | Path, *, env_value: str | None = None)
 
     key_path = Path(path)
     if key_path.exists():
+        if os.name == "posix":
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+            if mode & 0o077:
+                logger.warning(
+                    "Memory key file %s has overly permissive mode %04o; expected 0600",
+                    key_path,
+                    mode,
+                )
         raw = base64.b64decode(key_path.read_text(encoding="utf-8").strip(), validate=True)
         if len(raw) != _KEY_LEN:
             raise MemoryStoreError("Stored memory key has invalid length")
@@ -329,6 +341,17 @@ def load_or_create_memory_key(path: str | Path, *, env_value: str | None = None)
     encoded = base64.b64encode(key).decode("ascii")
     _atomic_write_private(key_path, encoded.encode("ascii"))
     return key
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(path.parent, dir_flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _atomic_write_private(target: Path, data: bytes) -> None:
@@ -632,6 +655,7 @@ class EncryptedMemoryStore:
             frame = _WAL_FRAME_LEN_STRUCT.pack(len(ciphertext)) + nonce + ciphertext
 
             self._wal_path.parent.mkdir(parents=True, exist_ok=True)
+            created_new = not self._wal_path.exists()
             flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
             fd = os.open(self._wal_path, flags, 0o600)
             try:
@@ -650,14 +674,24 @@ class EncryptedMemoryStore:
                 os.fsync(fd)
             finally:
                 os.close(fd)
+            if created_new:
+                with contextlib.suppress(OSError):
+                    _fsync_parent_dir(self._wal_path)
 
             with self._state_lock:
                 self._wal_seq = next_seq
                 self._wal_frame_count += 1
 
     def _mark_wal_persisted(self) -> None:
+        """Clear structural dirty state once the WAL frame is durably synced.
+
+        ``access_count`` updates from ``recall()`` are tracked separately via
+        ``_access_dirty`` (best-effort in-RAM) and flushed on ``compact()``,
+        ``sleep()``, or ``close()`` so reads never pay per-call ``fsync`` cost
+        or keep ``is_dirty`` stuck ``True`` after subsequent WAL appends.
+        """
         with self._state_lock:
-            if not self._unlogged_structural_dirty and not self._access_dirty:
+            if not self._unlogged_structural_dirty:
                 self._persisted_generation = self._generation
                 self._dirty = False
 
@@ -665,6 +699,35 @@ class EncryptedMemoryStore:
         with self._state_lock:
             self._conn.commit()
             return self._generation, self._conn.serialize(), self._wal_seq
+
+    def _write_encrypted_snapshot_locked(
+        self,
+        generation: int,
+        sqlite_bytes: bytes,
+        wal_seq_at_snapshot: int | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        if not force and generation < self._persisted_generation:
+            return
+        with self._state_lock:
+            if wal_seq_at_snapshot is not None and self._wal_seq != wal_seq_at_snapshot:
+                return
+        nonce = os.urandom(_NONCE_LEN)
+        ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
+        with self._file_lock(exclusive=True):
+            _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
+            self._wal_path.unlink(missing_ok=True)
+        with self._state_lock:
+            if generation > self._persisted_generation:
+                self._persisted_generation = generation
+            self._wal_base_seq = 0
+            self._wal_seq = 0
+            self._wal_frame_count = 0
+            if self._persisted_generation >= self._generation:
+                self._dirty = False
+                self._unlogged_structural_dirty = False
+                self._access_dirty = False
 
     def _write_encrypted_snapshot(
         self,
@@ -675,31 +738,15 @@ class EncryptedMemoryStore:
         force: bool = False,
     ) -> None:
         with self._io_lock:
-            if not force and generation < self._persisted_generation:
-                return
-            with self._state_lock:
-                if wal_seq_at_snapshot is not None and self._wal_seq != wal_seq_at_snapshot:
-                    return
-            nonce = os.urandom(_NONCE_LEN)
-            ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
-            with self._file_lock(exclusive=True):
-                _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
-                self._wal_path.unlink(missing_ok=True)
-            with self._state_lock:
-                if generation > self._persisted_generation:
-                    self._persisted_generation = generation
-                self._wal_base_seq = 0
-                self._wal_seq = 0
-                self._wal_frame_count = 0
-                if self._persisted_generation >= self._generation:
-                    self._dirty = False
-                    self._unlogged_structural_dirty = False
-                    self._access_dirty = False
+            self._write_encrypted_snapshot_locked(
+                generation, sqlite_bytes, wal_seq_at_snapshot, force=force
+            )
 
     def compact(self) -> None:
         """Atomically write compacted base ``.mem.enc`` and unlink ``.wal.enc``."""
-        generation, sqlite_bytes, wal_seq = self._snapshot_bytes()
-        self._write_encrypted_snapshot(generation, sqlite_bytes, wal_seq, force=True)
+        with self._io_lock:
+            generation, sqlite_bytes, wal_seq = self._snapshot_bytes()
+            self._write_encrypted_snapshot_locked(generation, sqlite_bytes, wal_seq, force=True)
 
     def save(self) -> None:
         """Perform full compaction into ``.mem.enc`` and unlink ``.wal.enc``."""
@@ -718,7 +765,9 @@ class EncryptedMemoryStore:
             self.compact()
 
     def close(self) -> None:
-        if self.is_dirty or self._wal_frame_count > 0 or self._wal_path.exists():
+        with self._state_lock:
+            needs_compact = self._dirty or self._access_dirty or self._wal_frame_count > 0
+        if needs_compact or self._wal_path.exists():
             self.compact()
         self._conn.close()
 
@@ -923,9 +972,10 @@ class EncryptedMemoryStore:
                 ids,
             )
             self._conn.commit()
+            # Keep recall() fast (no per-read WAL fsync). access_count is
+            # best-effort in-RAM and flushed on compact()/sleep()/close().
             with self._state_lock:
                 self._access_dirty = True
-            self._mark_dirty()
         return selected
 
     def format_recall_context(
@@ -1148,8 +1198,23 @@ class EncryptedMemoryStore:
         return deleted
 
     def purge_banned_user(self, user_id: str, *, persist: bool = True) -> int:
-        """Purge ALL memories for a banned user across every channel."""
-        return self.forget_user_memories(user_id, channel_id=None, persist=persist)
+        """Purge ALL memories for a banned user across every channel.
+
+        When ``persist=True``, optimizes FTS5 segments, runs ``VACUUM``, and
+        immediately compacts into ``.mem.enc`` while unlinking ``.wal.enc`` so
+        prior encrypted ``insert`` frames and SQLite freelist pages for the
+        banned user are physically removed right away.
+        """
+        deleted = self.forget_user_memories(user_id, channel_id=None, persist=False)
+        if persist:
+            if deleted:
+                with self._state_lock:
+                    self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                    self._conn.commit()
+                    self._conn.execute("VACUUM")
+            if deleted or self.is_dirty or self._wal_frame_count > 0 or self._wal_path.exists():
+                self.compact()
+        return deleted
 
     def _delete_ids(self, ids: list[str]) -> int:
         if not ids:

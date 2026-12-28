@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import stat
 import statistics
@@ -83,15 +84,34 @@ def test_wal_replay_durability_remember_forget_purge(tmp_path: Path) -> None:
     # Channel-scoped forget appends ONE delete_ids frame (does not rewrite .mem.enc).
     deleted = reopened.forget_user_memories("alice", channel_id="ch-1", persist=True)
     assert deleted == 3
-
-    # Ban purge appends ONE delete_ids frame across all channels.
-    purged = reopened.purge_banned_user("mallory", persist=True)
-    assert purged == 2
-
     assert mem_path.read_bytes() == base_bytes
     assert wal_path.exists()
-    assert reopened._wal_frame_count == 8
+    assert reopened._wal_frame_count == 7
+
+    # Simulate crash and confirm delete_ids WAL replay before testing ban purge compaction.
     reopened._conn.close()
+    replayed = EncryptedMemoryStore(mem_path, key, wal_compact_threshold=100)
+    assert replayed.recall("alpha note", channel_id="ch-1", user_id="alice") == []
+    assert replayed.recall("survivor cedar", channel_id="ch-1", user_id="alice") == []
+    assert replayed.recall("forgetme willow", channel_id="ch-1", user_id="alice") == []
+    assert len(replayed.recall("second channel", channel_id="ch-2", user_id="alice")) == 1
+    assert len(replayed.recall("pinecone cabin", channel_id="ch-1", user_id="bob")) == 1
+    assert len(replayed.recall("banned", channel_id="ch-1", user_id="mallory")) == 1
+    assert len(replayed.recall("banned", channel_id="ch-2", user_id="mallory")) == 1
+    assert replayed.count() == 4
+
+    # Ban purge compacts immediately into .mem.enc and leaves NO .wal.enc file behind.
+    purged = replayed.purge_banned_user("mallory", persist=True)
+    assert purged == 2
+    assert not wal_path.exists()
+    assert mem_path.exists()
+    assert mem_path.read_bytes() != base_bytes
+    assert replayed._wal_frame_count == 0
+    assert replayed._wal_seq == 0
+    serialized_after_purge = replayed._conn.serialize()
+    assert b"mallory banned ch1" not in serialized_after_purge
+    assert b"mallory banned ch2" not in serialized_after_purge
+    replayed._conn.close()
 
     recovered = EncryptedMemoryStore(mem_path, key, wal_compact_threshold=100)
     try:
@@ -242,18 +262,22 @@ def test_sleep_compact_and_auto_compaction(tmp_path: Path) -> None:
         assert store._wal_frame_count == 0
         assert store._wal_seq == 0
 
-        # Recall marks access_dirty; subsequent remember still uses O(delta) WAL append.
+        # Recall marks access_dirty (best-effort in-RAM) without leaving is_dirty stuck.
         assert len(store.recall("alpha", channel_id="ch-1")) == 1
+        assert store.is_dirty is False
+        assert store._access_dirty is True
         base_bytes = mem_path.read_bytes()
         store.remember(channel_id="ch-1", user_id="alice", content="fifth note epsilon", now=now)
         assert wal_path.exists()
         assert mem_path.read_bytes() == base_bytes
+        assert store.is_dirty is False
 
-        # sleep() folds WAL into .mem.enc and unlinks .wal.enc
+        # sleep() folds WAL and access_count updates into .mem.enc and unlinks .wal.enc
         store.sleep(now=now + 60.0)
         assert not wal_path.exists()
         assert store._wal_frame_count == 0
         assert store._wal_seq == 0
+        assert store._access_dirty is False
     finally:
         store.close()
 
@@ -345,3 +369,132 @@ def test_50k_memory_wal_vs_snapshot_benchmark(tmp_path: Path) -> None:
         assert "benchmark_delta_token_24" in hits[0].content
     finally:
         reopened.close()
+
+
+def test_close_after_sleep_unpersisted_and_remember_persists_all(tmp_path: Path) -> None:
+    store, mem_path, wal_path, key = _open_store(tmp_path, wal_compact_threshold=100)
+    now = 1_700_000_000.0
+    store.remember(
+        channel_id="ch-1",
+        user_id="alice",
+        content="expired ephemeral note",
+        ttl_seconds=5,
+        now=now,
+    )
+    store.remember(channel_id="ch-1", user_id="alice", content="survivor cedar note", now=now)
+    store.compact()
+
+    stats = store.sleep(now=now + 60.0, persist=False)
+    assert stats["pruned_expired"] == 1
+    assert store.is_dirty is True
+    assert store._unlogged_structural_dirty is True
+
+    store.remember(
+        channel_id="ch-1",
+        user_id="alice",
+        content="post sleep persistent note",
+        now=now + 61.0,
+        persist=True,
+    )
+    assert store.is_dirty is False
+    assert store._unlogged_structural_dirty is False
+    assert not wal_path.exists()
+
+    store.close()
+
+    reopened = EncryptedMemoryStore(mem_path, key)
+    try:
+        assert reopened.count() == 2
+        assert reopened.recall("expired ephemeral", channel_id="ch-1", user_id="alice") == []
+        assert len(reopened.recall("survivor cedar", channel_id="ch-1", user_id="alice")) == 1
+        assert len(reopened.recall("post sleep", channel_id="ch-1", user_id="alice")) == 1
+    finally:
+        reopened.close()
+
+
+def test_recall_then_remember_clean_dirty_state_and_access_flush(tmp_path: Path) -> None:
+    store, mem_path, wal_path, key = _open_store(tmp_path, wal_compact_threshold=100)
+    now = 1_700_000_000.0
+    first_id = store.remember(
+        channel_id="ch-1", user_id="alice", content="alpha compass bearing", now=now
+    )
+    store.compact()
+    base_bytes = mem_path.read_bytes()
+
+    hits = store.recall("alpha compass", channel_id="ch-1", user_id="alice", now=now)
+    assert len(hits) == 1
+    assert store.is_dirty is False
+    assert store._access_dirty is True
+
+    store.remember(
+        channel_id="ch-1", user_id="alice", content="beta lantern oil", now=now + 1, persist=True
+    )
+    assert wal_path.exists()
+    assert mem_path.read_bytes() == base_bytes
+    assert store.is_dirty is False
+    assert store._access_dirty is True
+
+    store.close()
+    assert not wal_path.exists()
+
+    reopened = EncryptedMemoryStore(mem_path, key)
+    try:
+        row = reopened._conn.execute(
+            "SELECT access_count FROM memories WHERE id = ?", (first_id,)
+        ).fetchone()
+        assert row is not None and int(row["access_count"]) == 1
+        assert len(reopened.recall("beta lantern", channel_id="ch-1", user_id="alice")) == 1
+    finally:
+        reopened.close()
+
+
+def test_update_access_wal_frame_replay(tmp_path: Path) -> None:
+    store, mem_path, wal_path, key = _open_store(tmp_path, wal_compact_threshold=100)
+    mem_id = store.remember(channel_id="ch-1", user_id="alice", content="replay access counter")
+    store.compact()
+    store._append_wal_frame({"op": "update_access", "ids": [mem_id]})
+    store._conn.close()
+
+    reopened = EncryptedMemoryStore(mem_path, key)
+    try:
+        row = reopened._conn.execute(
+            "SELECT access_count FROM memories WHERE id = ?", (mem_id,)
+        ).fetchone()
+        assert row is not None and int(row["access_count"]) == 1
+    finally:
+        reopened.close()
+
+
+def test_keyfile_permission_warning_and_wal_parent_fsync(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if os.name != "posix":
+        pytest.skip("POSIX permission & dir fsync semantics")
+
+    key_path = tmp_path / "loose.key"
+    _ = load_or_create_memory_key(key_path)
+    os.chmod(key_path, 0o644)
+    with caplog.at_level(logging.WARNING, logger="campfire_companion.memory"):
+        key = load_or_create_memory_key(key_path)
+    assert any("0644" in rec.message for rec in caplog.records)
+
+    fsync_calls: list[int] = []
+    real_fsync = os.fsync
+
+    def tracking_fsync(fd: int) -> None:
+        fsync_calls.append(fd)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", tracking_fsync)
+    mem_path = tmp_path / "fsync.mem.enc"
+    store = EncryptedMemoryStore(mem_path, key, wal_compact_threshold=100)
+    try:
+        # Creating a brand-new .wal.enc fsyncs both the file fd and parent directory fd (>= 2).
+        store.remember(channel_id="ch-1", user_id="alice", content="first wal write")
+        assert len(fsync_calls) >= 2
+        # Second append to existing .wal.enc fsyncs only the file fd (1 call).
+        fsync_calls.clear()
+        store.remember(channel_id="ch-1", user_id="alice", content="second wal write")
+        assert len(fsync_calls) == 1
+    finally:
+        store.close()
