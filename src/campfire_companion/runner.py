@@ -830,7 +830,7 @@ class CompanionRunner:
                 return
             except TimeoutError:
                 try:
-                    stats = self.memory.sleep(persist=False)
+                    stats = await asyncio.to_thread(self.memory.sleep, persist=False)
                     await self.memory.save_async()
                     logger.info("Memory sleep consolidation: %s", stats)
                 except Exception as exc:

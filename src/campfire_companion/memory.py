@@ -485,16 +485,48 @@ class EncryptedMemoryStore:
             "CREATE INDEX IF NOT EXISTS idx_memories_channel_user ON memories (channel_id, user_id)"
         )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_user ON memories (user_id)")
+        fts_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
+        ).fetchone()
+        fts_sql = str(fts_row[0] or "") if fts_row is not None else ""
+        needs_fts_migrate = fts_row is not None and "content='memories'" not in fts_sql.lower()
+        if needs_fts_migrate:
+            self._conn.execute("DROP TABLE memories_fts")
         self._conn.execute(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                id UNINDEXED,
-                channel_id UNINDEXED,
-                user_id UNINDEXED,
-                content
+                content,
+                content='memories',
+                content_rowid='rowid'
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES('delete', old.rowid, old.content);
+            END
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES('delete', old.rowid, old.content);
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END
+            """
+        )
+        if needs_fts_migrate:
+            self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
         self._conn.commit()
 
     def _load_encrypted(self) -> None:
@@ -602,7 +634,6 @@ class EncryptedMemoryStore:
                 ) from exc
             raw_src_msg = record.get("source_message_id")
             src_msg_id = str(raw_src_msg) if raw_src_msg is not None else None
-            self._conn.execute("DELETE FROM memories_fts WHERE id = ?", (mem_id,))
             self._conn.execute(
                 """
                 INSERT OR REPLACE INTO memories
@@ -623,10 +654,6 @@ class EncryptedMemoryStore:
                     expires_at,
                     src_msg_id,
                 ),
-            )
-            self._conn.execute(
-                "INSERT INTO memories_fts (id, channel_id, user_id, content) VALUES (?, ?, ?, ?)",
-                (mem_id, channel_id, user_id, content),
             )
             evicted_ids = record.get("evicted_ids")
             if evicted_ids is not None:
@@ -848,10 +875,6 @@ class EncryptedMemoryStore:
                     src_msg_id,
                 ),
             )
-            self._conn.execute(
-                "INSERT INTO memories_fts (id, channel_id, user_id, content) VALUES (?, ?, ?, ?)",
-                (mem_id, channel_id, user_id, scrubbed),
-            )
             evicted_ids = self._enforce_memory_cap_ids()
             self._conn.commit()
             had_unlogged = self._unlogged_structural_dirty
@@ -931,7 +954,7 @@ class EncryptedMemoryStore:
                        m.strength, m.created_at, m.updated_at,
                        bm25(memories_fts) AS raw_bm25
                 FROM memories_fts
-                JOIN memories m ON m.id = memories_fts.id
+                JOIN memories m ON m.rowid = memories_fts.rowid
                 WHERE memories_fts MATCH ?
                   AND m.channel_id = ?
                   AND (m.expires_at IS NULL OR m.expires_at > ?)
@@ -948,7 +971,7 @@ class EncryptedMemoryStore:
                        m.strength, m.created_at, m.updated_at,
                        bm25(memories_fts) AS raw_bm25
                 FROM memories_fts
-                JOIN memories m ON m.id = memories_fts.id
+                JOIN memories m ON m.rowid = memories_fts.rowid
                 WHERE memories_fts MATCH ?
                   AND m.channel_id = ?
                   AND (m.expires_at IS NULL OR m.expires_at > ?)
@@ -1290,7 +1313,6 @@ class EncryptedMemoryStore:
         if not ids:
             return 0
         id_tuples = [(mid,) for mid in ids]
-        self._conn.executemany("DELETE FROM memories_fts WHERE id = ?", id_tuples)
         self._conn.executemany("DELETE FROM memories WHERE id = ?", id_tuples)
         return len(ids)
 

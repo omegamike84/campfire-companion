@@ -317,10 +317,6 @@ def test_50k_memory_wal_vs_snapshot_benchmark(tmp_path: Path) -> None:
         """,
         mem_rows,
     )
-    store._conn.executemany(
-        "INSERT INTO memories_fts (id, channel_id, user_id, content) VALUES (?, ?, ?, ?)",
-        fts_rows,
-    )
     store._conn.commit()
     assert store.count() == total_seed
 
