@@ -36,6 +36,28 @@ _ACTION_FENCE_RE = re.compile(
     re.DOTALL | re.IGNORECASE,
 )
 
+# Neutralize @everyone / @here mass pings while preserving emails (e.g. alice@here.com),
+# identifiers (e.g. @here_test), and domain-like tokens (e.g. @here.com).
+_MASS_MENTION_RE = re.compile(
+    r"(?<![A-Za-z0-9_])@(everyone|here)(?![A-Za-z0-9_]|\.[A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
+
+def neutralize_mass_mentions(text: str) -> str:
+    """Replace literal ``@everyone`` / ``@here`` pings with ``[at]everyone`` / ``[at]here``."""
+    return _MASS_MENTION_RE.sub(lambda m: f"[at]{m.group(1).lower()}", text)
+
+
+def _neutralize_recursive(value: Any) -> Any:
+    if isinstance(value, str):
+        return neutralize_mass_mentions(value)
+    if isinstance(value, dict):
+        return {k: _neutralize_recursive(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_neutralize_recursive(item) for item in value]
+    return value
+
 
 class ActionValidationError(ValueError):
     """Raised when an action payload is disallowed, unknown, malformed, or oversized."""
@@ -130,7 +152,7 @@ def _validate_remind(payload: dict[str, Any]) -> ValidatedAction:
     delay = payload.get("delay_seconds")
     if not isinstance(text, str) or not text.strip():
         raise ActionValidationError("remind.text must be a non-empty string")
-    text_clean = text.strip()
+    text_clean = neutralize_mass_mentions(text.strip())
     if len(text_clean) > MAX_REMIND_TEXT_CHARS:
         raise ActionValidationError(f"remind.text exceeds {MAX_REMIND_TEXT_CHARS} chars")
     if not _is_strict_int(delay) or not (
@@ -158,7 +180,7 @@ def _validate_create_poll(payload: dict[str, Any]) -> ValidatedAction:
 
     if not isinstance(question, str) or not question.strip():
         raise ActionValidationError("create_poll.question must be a non-empty string")
-    q_clean = question.strip()
+    q_clean = neutralize_mass_mentions(question.strip())
     if len(q_clean) > MAX_POLL_QUESTION_CHARS:
         raise ActionValidationError(f"create_poll.question exceeds {MAX_POLL_QUESTION_CHARS} chars")
     if not isinstance(options, list) or not (MIN_POLL_OPTIONS <= len(options) <= MAX_POLL_OPTIONS):
@@ -169,7 +191,7 @@ def _validate_create_poll(payload: dict[str, Any]) -> ValidatedAction:
     for opt in options:
         if not isinstance(opt, str) or not opt.strip():
             raise ActionValidationError("create_poll.options entries must be non-empty strings")
-        opt_clean = opt.strip()
+        opt_clean = neutralize_mass_mentions(opt.strip())
         if len(opt_clean) > MAX_POLL_OPTION_CHARS:
             raise ActionValidationError(f"create_poll option exceeds {MAX_POLL_OPTION_CHARS} chars")
         cleaned_options.append(opt_clean)
@@ -219,8 +241,13 @@ def _validate_toy_event(payload: dict[str, Any]) -> ValidatedAction:
     summary = payload.get("summary_body", "")
     if not isinstance(summary, str):
         raise ActionValidationError("toy_event.summary_body must be a string")
+    clean_summary = neutralize_mass_mentions(summary)
+    clean_payload = dict(payload)
+    clean_payload["summary_body"] = clean_summary
+    if isinstance(payload.get("data"), dict):
+        clean_payload["data"] = _neutralize_recursive(payload["data"])
     try:
-        toy = ToyEvent.from_dict(payload, summary_body=summary)
+        toy = ToyEvent.from_dict(clean_payload, summary_body=clean_summary)
     except (TypeError, ValueError) as exc:
         raise ActionValidationError(f"Invalid toy_event payload: {exc}") from exc
     return ValidatedAction(

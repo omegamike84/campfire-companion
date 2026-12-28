@@ -1,15 +1,20 @@
-"""AES-256-GCM encrypted in-memory SQLite FTS5 memory store (``.mem.enc``).
+"""AES-256-GCM encrypted in-memory SQLite FTS5 memory store (``.mem.enc`` + ``.wal.enc``).
 
 Security & privacy properties:
 - Zero plaintext SQLite ever touches disk: SQLite runs strictly in-memory and is
   persisted via ``serialize()`` -> ``AES-256-GCM`` -> atomic ``0o600`` write
   (temp file + ``fsync`` + ``os.replace``).
+- Incremental ``O(delta)`` durability via an append-only AES-256-GCM delta WAL
+  (``.wal.enc``) with strictly monotonic sequence numbers bound into the GCM AAD
+  under exclusive POSIX ``flock`` + ``0o600`` + ``os.fsync()``. Fail-closed replay
+  rejects tampering, reordering, sequence gaps, header corruption, and truncation.
 - Hybrid retrieval (BM25 + token overlap + strength decay + Jaccard dedupe)
   requiring zero embedding API calls.
 - Strict isolation by ``channel_id`` (and optionally ``(channel_id, user_id)``).
 - Secret scrubbing BEFORE storage AND before view export.
 - Hard ~1200-char recall budget wrapped via ``wrap_untrusted_text``.
-- Idle ``sleep()`` consolidation (merges near-dupes, decays weak entries, prunes).
+- Idle ``sleep()`` consolidation (merges near-dupes, decays weak entries, prunes,
+  and compacts the WAL into ``.mem.enc``).
 """
 
 from __future__ import annotations
@@ -18,10 +23,13 @@ import base64
 import binascii
 import contextlib
 import json
+import logging
 import math
 import os
 import re
 import sqlite3
+import stat
+import struct
 import tempfile
 import threading
 import time
@@ -41,9 +49,16 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 from campfire_companion.gates import wrap_untrusted_text
 
+logger = logging.getLogger("campfire_companion.memory")
+
 _MAGIC = b"CFMEM1\x00\x00"
+_WAL_MAGIC = b"CFWAL1\x00\x00"
+_WAL_FRAME_LEN_STRUCT = struct.Struct(">I")
+_WAL_SEQ_STRUCT = struct.Struct(">Q")
+_GCM_TAG_LEN = 16
 _NONCE_LEN = 12
 _KEY_LEN = 32
+DEFAULT_WAL_COMPACT_THRESHOLD = 500
 MAX_RECALL_CHARS = 1200
 MAX_ENTRY_CHARS = 1000
 MAX_VIEW_RESPONSE_BYTES = 15_000
@@ -287,7 +302,12 @@ def _build_fts_query(query: str) -> str:
     return " OR ".join(f'"{t}"' for t in tokens if t.isalnum())
 
 
-def load_or_create_memory_key(path: str | Path, *, env_value: str | None = None) -> bytes:
+def load_or_create_memory_key(
+    path: str | Path,
+    *,
+    env_value: str | None = None,
+    allow_local_keyfile: bool = True,
+) -> bytes:
     """Load a 32-byte AES-256-GCM key from env (hex/base64) or a ``0o600`` key file."""
     if env_value:
         raw_str = env_value.strip()
@@ -309,15 +329,39 @@ def load_or_create_memory_key(path: str | Path, *, env_value: str | None = None)
 
     key_path = Path(path)
     if key_path.exists():
+        if os.name == "posix":
+            mode = stat.S_IMODE(key_path.stat().st_mode)
+            if mode & 0o077:
+                logger.warning(
+                    "Memory key file %s has overly permissive mode %04o; expected 0600",
+                    key_path,
+                    mode,
+                )
         raw = base64.b64decode(key_path.read_text(encoding="utf-8").strip(), validate=True)
         if len(raw) != _KEY_LEN:
             raise MemoryStoreError("Stored memory key has invalid length")
         return raw
 
+    if not allow_local_keyfile:
+        raise MemoryStoreError(
+            "CAMPFIRE_COMPANION_MEMORY_KEY (or _FILE) is required when CAMPFIRE_DEV_MODE is false"
+        )
+
     key = os.urandom(_KEY_LEN)
     encoded = base64.b64encode(key).decode("ascii")
     _atomic_write_private(key_path, encoded.encode("ascii"))
     return key
+
+
+def _fsync_parent_dir(path: Path) -> None:
+    if os.name != "posix":
+        return
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0)
+    dir_fd = os.open(path.parent, dir_flags)
+    try:
+        os.fsync(dir_fd)
+    finally:
+        os.close(dir_fd)
 
 
 def _atomic_write_private(target: Path, data: bytes) -> None:
@@ -339,7 +383,7 @@ def _atomic_write_private(target: Path, data: bytes) -> None:
 
 
 class EncryptedMemoryStore:
-    """In-memory SQLite FTS5 store persisted strictly as AES-256-GCM ``.mem.enc``."""
+    """In-memory SQLite FTS5 store persisted strictly as AES-256-GCM ``.mem.enc`` + ``.wal.enc``."""
 
     def __init__(
         self,
@@ -347,25 +391,35 @@ class EncryptedMemoryStore:
         key: bytes,
         *,
         max_total_memories: int | None = None,
+        wal_compact_threshold: int = DEFAULT_WAL_COMPACT_THRESHOLD,
     ) -> None:
         if len(key) != _KEY_LEN:
             raise MemoryStoreError("AES-256-GCM memory key must be exactly 32 bytes")
         self.path = Path(path)
+        self._wal_path = self.path.with_name(f"{self.path.name}.wal.enc")
         self._lock_path = self.path.with_name(f"{self.path.name}.lock")
         self._key = key
         self._aesgcm = AESGCM(key)
         self._max_total_memories = (
             int(max_total_memories) if max_total_memories is not None else MAX_TOTAL_MEMORIES
         )
+        self._wal_compact_threshold = max(1, int(wal_compact_threshold))
         self._state_lock = threading.RLock()
         self._io_lock = threading.Lock()
-        self._conn = sqlite3.connect(":memory:")
+        self._conn = sqlite3.connect(":memory:", check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
+        self._conn.execute("PRAGMA secure_delete = ON")
         self._dirty = False
+        self._unlogged_structural_dirty = False
+        self._access_dirty = False
         self._generation = 0
         self._persisted_generation = 0
+        self._snapshot_nonce: bytes = bytes(_NONCE_LEN)
+        self._wal_base_seq = 0
+        self._wal_seq = 0
+        self._wal_frame_count = 0
 
-        if self.path.exists():
+        if self.path.exists() or self._wal_path.exists():
             self._load_encrypted()
         else:
             self._init_schema()
@@ -414,81 +468,361 @@ class EncryptedMemoryStore:
                 access_count INTEGER NOT NULL DEFAULT 0,
                 created_at REAL NOT NULL,
                 updated_at REAL NOT NULL,
-                expires_at REAL
+                expires_at REAL,
+                source_message_id TEXT
             )
             """
+        )
+        cols = {
+            str(r[1]) for r in self._conn.execute("PRAGMA table_info(memories)").fetchall()
+        }
+        if "source_message_id" not in cols:
+            self._conn.execute("ALTER TABLE memories ADD COLUMN source_message_id TEXT")
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_memories_source_msg ON memories (source_message_id)"
         )
         self._conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_memories_channel_user ON memories (channel_id, user_id)"
         )
         self._conn.execute("CREATE INDEX IF NOT EXISTS idx_memories_user ON memories (user_id)")
+        fts_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'memories_fts'"
+        ).fetchone()
+        fts_sql = str(fts_row[0] or "") if fts_row is not None else ""
+        needs_fts_migrate = fts_row is not None and "content='memories'" not in fts_sql.lower()
+        if needs_fts_migrate:
+            self._conn.execute("DROP TABLE memories_fts")
         self._conn.execute(
             """
             CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-                id UNINDEXED,
-                channel_id UNINDEXED,
-                user_id UNINDEXED,
-                content
+                content,
+                content='memories',
+                content_rowid='rowid'
             )
             """
         )
+        self._conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS memories_ai AFTER INSERT ON memories BEGIN
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS memories_ad AFTER DELETE ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES('delete', old.rowid, old.content);
+            END
+            """
+        )
+        self._conn.execute(
+            """
+            CREATE TRIGGER IF NOT EXISTS memories_au AFTER UPDATE OF content ON memories BEGIN
+                INSERT INTO memories_fts(memories_fts, rowid, content)
+                VALUES('delete', old.rowid, old.content);
+                INSERT INTO memories_fts(rowid, content) VALUES (new.rowid, new.content);
+            END
+            """
+        )
+        if needs_fts_migrate:
+            self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
         self._conn.commit()
 
     def _load_encrypted(self) -> None:
         with self._file_lock(exclusive=False):
-            blob = self.path.read_bytes()
-        if len(blob) < len(_MAGIC) + _NONCE_LEN + 16 or not blob.startswith(_MAGIC):
-            raise MemoryStoreError("Encrypted memory file header is invalid or corrupted")
-        nonce = blob[len(_MAGIC) : len(_MAGIC) + _NONCE_LEN]
-        ciphertext = blob[len(_MAGIC) + _NONCE_LEN :]
-        try:
-            sqlite_bytes = self._aesgcm.decrypt(nonce, ciphertext, _MAGIC)
-        except InvalidTag as exc:
-            raise MemoryStoreError(
-                "Failed to decrypt memory store (wrong key or tampered file)"
-            ) from exc
-        self._conn.deserialize(sqlite_bytes)
-        self._init_schema()
+            has_base = self.path.exists()
+            if has_base:
+                blob = self.path.read_bytes()
+                if len(blob) < len(_MAGIC) + _NONCE_LEN + _GCM_TAG_LEN or not blob.startswith(
+                    _MAGIC
+                ):
+                    raise MemoryStoreError("Encrypted memory file header is invalid or corrupted")
+                nonce = blob[len(_MAGIC) : len(_MAGIC) + _NONCE_LEN]
+                ciphertext = blob[len(_MAGIC) + _NONCE_LEN :]
+                try:
+                    sqlite_bytes = self._aesgcm.decrypt(nonce, ciphertext, _MAGIC)
+                except InvalidTag as exc:
+                    raise MemoryStoreError(
+                        "Failed to decrypt memory store (wrong key or tampered file)"
+                    ) from exc
+                self._conn.deserialize(sqlite_bytes)
+                self._snapshot_nonce = bytes(nonce)
+            self._init_schema()
+            self._replay_wal_locked()
 
-    def _snapshot_bytes(self) -> tuple[int, bytes]:
+    def _replay_wal_locked(self) -> None:
+        """Read, authenticate, and replay ``.wal.enc`` strictly (fail-closed)."""
+        if not self._wal_path.exists():
+            self._wal_seq = self._wal_base_seq
+            self._wal_frame_count = 0
+            return
+        raw = self._wal_path.read_bytes()
+        if len(raw) < len(_WAL_MAGIC) or not raw.startswith(_WAL_MAGIC):
+            raise MemoryStoreError("Encrypted WAL header is invalid or corrupted")
+
+        offset = len(_WAL_MAGIC)
+        total_len = len(raw)
+        expected_seq = self._wal_base_seq + 1
+        replayed_frames = 0
+        last_seq = self._wal_base_seq
+
+        while offset < total_len:
+            if offset + _WAL_FRAME_LEN_STRUCT.size > total_len:
+                raise MemoryStoreError(f"Encrypted WAL frame {expected_seq} header is truncated")
+            (ct_len,) = _WAL_FRAME_LEN_STRUCT.unpack_from(raw, offset)
+            offset += _WAL_FRAME_LEN_STRUCT.size
+            if ct_len < _GCM_TAG_LEN:
+                raise MemoryStoreError(
+                    f"Encrypted WAL frame {expected_seq} has invalid ciphertext length"
+                )
+            frame_end = offset + _NONCE_LEN + ct_len
+            if frame_end > total_len:
+                raise MemoryStoreError(f"Encrypted WAL frame {expected_seq} payload is truncated")
+            nonce = raw[offset : offset + _NONCE_LEN]
+            ciphertext = raw[offset + _NONCE_LEN : frame_end]
+            offset = frame_end
+
+            aad = _WAL_MAGIC + self._snapshot_nonce + _WAL_SEQ_STRUCT.pack(expected_seq)
+            try:
+                plaintext = self._aesgcm.decrypt(nonce, ciphertext, aad)
+            except InvalidTag as exc:
+                raise MemoryStoreError(
+                    f"Failed to decrypt WAL frame {expected_seq} "
+                    "(wrong key, tampering, reordering, or sequence gap)"
+                ) from exc
+
+            try:
+                record = json.loads(plaintext.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                raise MemoryStoreError(
+                    f"Encrypted WAL frame {expected_seq} contains malformed JSON"
+                ) from exc
+
+            if not isinstance(record, dict) or record.get("seq") != expected_seq:
+                raise MemoryStoreError(
+                    f"Encrypted WAL frame sequence mismatch (expected {expected_seq})"
+                )
+
+            self._apply_wal_record(record, expected_seq)
+            last_seq = expected_seq
+            expected_seq += 1
+            replayed_frames += 1
+
+        self._conn.commit()
+        self._wal_seq = last_seq
+        self._wal_frame_count = replayed_frames
+
+    def _apply_wal_record(self, record: dict[str, Any], expected_seq: int) -> None:
+        op = record.get("op")
+        if op == "insert":
+            try:
+                mem_id = str(record["id"])
+                channel_id = str(record["channel_id"])
+                user_id = str(record["user_id"])
+                content = str(record["content"])
+                norm_tokens = str(record["norm_tokens"])
+                strength = float(record["strength"])
+                access_count = int(record.get("access_count", 0))
+                created_at = float(record["created_at"])
+                updated_at = float(record["updated_at"])
+                raw_expires = record.get("expires_at")
+                expires_at = float(raw_expires) if raw_expires is not None else None
+            except (KeyError, TypeError, ValueError) as exc:
+                raise MemoryStoreError(
+                    f"Encrypted WAL insert frame {expected_seq} is malformed"
+                ) from exc
+            raw_src_msg = record.get("source_message_id")
+            src_msg_id = str(raw_src_msg) if raw_src_msg is not None else None
+            self._conn.execute(
+                """
+                INSERT OR REPLACE INTO memories
+                    (id, channel_id, user_id, content, norm_tokens, strength, access_count,
+                     created_at, updated_at, expires_at, source_message_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mem_id,
+                    channel_id,
+                    user_id,
+                    content,
+                    norm_tokens,
+                    strength,
+                    access_count,
+                    created_at,
+                    updated_at,
+                    expires_at,
+                    src_msg_id,
+                ),
+            )
+            evicted_ids = record.get("evicted_ids")
+            if evicted_ids is not None:
+                if not isinstance(evicted_ids, list):
+                    raise MemoryStoreError(
+                        f"Encrypted WAL insert frame {expected_seq} has invalid evicted_ids"
+                    )
+                if evicted_ids:
+                    self._delete_ids([str(mid) for mid in evicted_ids])
+            return
+
+        if op == "delete_ids":
+            ids = record.get("ids")
+            if not isinstance(ids, list):
+                raise MemoryStoreError(
+                    f"Encrypted WAL delete_ids frame {expected_seq} has invalid ids"
+                )
+            self._delete_ids([str(mid) for mid in ids])
+            return
+
+        if op == "update_access":
+            ids = record.get("ids")
+            if not isinstance(ids, list):
+                raise MemoryStoreError(
+                    f"Encrypted WAL update_access frame {expected_seq} has invalid ids"
+                )
+            if ids:
+                self._conn.executemany(
+                    "UPDATE memories SET access_count = access_count + 1 WHERE id = ?",
+                    [(str(mid),) for mid in ids],
+                )
+            return
+
+        raise MemoryStoreError(f"Unsupported WAL op {op!r} at frame {expected_seq}")
+
+    def _append_wal_frame(self, delta_payload: dict[str, Any]) -> None:
+        with self._io_lock, self._file_lock(exclusive=True):
+            with self._state_lock:
+                next_seq = self._wal_seq + 1
+                snap_nonce = self._snapshot_nonce
+                record = dict(delta_payload)
+                record["seq"] = next_seq
+            plaintext = json.dumps(
+                record,
+                sort_keys=True,
+                separators=(",", ":"),
+                ensure_ascii=False,
+            ).encode("utf-8")
+            nonce = os.urandom(_NONCE_LEN)
+            aad = _WAL_MAGIC + snap_nonce + _WAL_SEQ_STRUCT.pack(next_seq)
+            ciphertext = self._aesgcm.encrypt(nonce, plaintext, aad)
+            frame = _WAL_FRAME_LEN_STRUCT.pack(len(ciphertext)) + nonce + ciphertext
+
+            self._wal_path.parent.mkdir(parents=True, exist_ok=True)
+            created_new = not self._wal_path.exists()
+            flags = os.O_CREAT | os.O_WRONLY | os.O_APPEND
+            fd = os.open(self._wal_path, flags, 0o600)
+            try:
+                if os.name == "posix":
+                    with contextlib.suppress(OSError):
+                        os.fchmod(fd, 0o600)
+                file_size = os.fstat(fd).st_size
+                data = (_WAL_MAGIC + frame) if file_size == 0 else frame
+                view = memoryview(data)
+                written = 0
+                while written < len(view):
+                    n = os.write(fd, view[written:])
+                    if n <= 0:
+                        raise MemoryStoreError("Short write appending encrypted WAL frame")
+                    written += n
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            if created_new:
+                with contextlib.suppress(OSError):
+                    _fsync_parent_dir(self._wal_path)
+
+            with self._state_lock:
+                self._wal_seq = next_seq
+                self._wal_frame_count += 1
+
+    def _mark_wal_persisted(self) -> None:
+        """Clear structural dirty state once the WAL frame is durably synced.
+
+        ``access_count`` updates from ``recall()`` are tracked separately via
+        ``_access_dirty`` (best-effort in-RAM) and flushed on ``compact()``,
+        ``sleep()``, or ``close()`` so reads never pay per-call ``fsync`` cost
+        or keep ``is_dirty`` stuck ``True`` after subsequent WAL appends.
+        """
+        with self._state_lock:
+            if not self._unlogged_structural_dirty:
+                self._persisted_generation = self._generation
+                self._dirty = False
+
+    def _snapshot_bytes(self) -> tuple[int, bytes, int]:
         with self._state_lock:
             self._conn.commit()
-            return self._generation, self._conn.serialize()
+            return self._generation, self._conn.serialize(), self._wal_seq
 
-    def _write_encrypted_snapshot(self, generation: int, sqlite_bytes: bytes) -> None:
-        with self._io_lock:
-            if generation < self._persisted_generation:
+    def _write_encrypted_snapshot_locked(
+        self,
+        generation: int,
+        sqlite_bytes: bytes,
+        wal_seq_at_snapshot: int | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        if not force and generation < self._persisted_generation:
+            return
+        with self._state_lock:
+            if wal_seq_at_snapshot is not None and self._wal_seq != wal_seq_at_snapshot:
                 return
-            nonce = os.urandom(_NONCE_LEN)
-            ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
-            with self._file_lock(exclusive=True):
-                _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
-            with self._state_lock:
-                if generation > self._persisted_generation:
-                    self._persisted_generation = generation
-                if self._persisted_generation >= self._generation:
-                    self._dirty = False
+        nonce = os.urandom(_NONCE_LEN)
+        ciphertext = self._aesgcm.encrypt(nonce, sqlite_bytes, _MAGIC)
+        with self._file_lock(exclusive=True):
+            _atomic_write_private(self.path, _MAGIC + nonce + ciphertext)
+            self._wal_path.unlink(missing_ok=True)
+        with self._state_lock:
+            if generation > self._persisted_generation:
+                self._persisted_generation = generation
+            self._snapshot_nonce = bytes(nonce)
+            self._wal_base_seq = 0
+            self._wal_seq = 0
+            self._wal_frame_count = 0
+            if self._persisted_generation >= self._generation:
+                self._dirty = False
+                self._unlogged_structural_dirty = False
+                self._access_dirty = False
+
+    def _write_encrypted_snapshot(
+        self,
+        generation: int,
+        sqlite_bytes: bytes,
+        wal_seq_at_snapshot: int | None = None,
+        *,
+        force: bool = False,
+    ) -> None:
+        with self._io_lock:
+            self._write_encrypted_snapshot_locked(
+                generation, sqlite_bytes, wal_seq_at_snapshot, force=force
+            )
+
+    def compact(self) -> None:
+        """Atomically write compacted base ``.mem.enc`` and unlink ``.wal.enc``."""
+        with self._io_lock:
+            generation, sqlite_bytes, wal_seq = self._snapshot_bytes()
+            self._write_encrypted_snapshot_locked(generation, sqlite_bytes, wal_seq, force=True)
 
     def save(self) -> None:
-        """Commit in-memory SQLite state, encrypt with AES-256-GCM, and write atomically."""
-        generation, sqlite_bytes = self._snapshot_bytes()
-        self._write_encrypted_snapshot(generation, sqlite_bytes)
+        """Perform full compaction into ``.mem.enc`` and unlink ``.wal.enc``."""
+        self.compact()
 
     async def save_async(self) -> None:
         """Snapshot on the calling thread and persist encrypted bytes via ``asyncio.to_thread``."""
         import asyncio
 
-        generation, sqlite_bytes = self._snapshot_bytes()
-        await asyncio.to_thread(self._write_encrypted_snapshot, generation, sqlite_bytes)
+        generation, sqlite_bytes, wal_seq = self._snapshot_bytes()
+        await asyncio.to_thread(self._write_encrypted_snapshot, generation, sqlite_bytes, wal_seq)
 
     def flush(self) -> None:
-        """Synchronously persist pending changes if the store is dirty."""
+        """Ensure buffered changes are durably persisted."""
         if self.is_dirty:
-            self.save()
+            self.compact()
 
     def close(self) -> None:
-        if self.is_dirty:
-            self.save()
+        with self._state_lock:
+            needs_compact = self._dirty or self._access_dirty or self._wal_frame_count > 0
+        if needs_compact or self._wal_path.exists():
+            self.compact()
         self._conn.close()
 
     def __enter__(self) -> EncryptedMemoryStore:
@@ -505,6 +839,7 @@ class EncryptedMemoryStore:
         content: str,
         strength: float = 1.0,
         ttl_seconds: float | None = None,
+        source_message_id: str | None = None,
         now: float | None = None,
         persist: bool = True,
     ) -> str:
@@ -517,44 +852,69 @@ class EncryptedMemoryStore:
         mem_id = str(uuid4())
         bounded_strength = max(0.05, min(float(strength), 2.0))
         expires_at = (ts + float(ttl_seconds)) if ttl_seconds is not None else None
+        src_msg_id = str(source_message_id).strip().lower() if source_message_id else None
 
-        self._conn.execute(
-            """
-            INSERT INTO memories
-                (id, channel_id, user_id, content, norm_tokens, strength, access_count,
-                 created_at, updated_at, expires_at)
-            VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)
-            """,
-            (
-                mem_id,
-                channel_id,
-                user_id,
-                scrubbed,
-                tokens_str,
-                bounded_strength,
-                ts,
-                ts,
-                expires_at,
-            ),
-        )
-        self._conn.execute(
-            "INSERT INTO memories_fts (id, channel_id, user_id, content) VALUES (?, ?, ?, ?)",
-            (mem_id, channel_id, user_id, scrubbed),
-        )
-        self._enforce_memory_cap()
-        self._conn.commit()
-        self._mark_dirty()
+        with self._state_lock:
+            self._conn.execute(
+                """
+                INSERT INTO memories
+                    (id, channel_id, user_id, content, norm_tokens, strength, access_count,
+                     created_at, updated_at, expires_at, source_message_id)
+                VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)
+                """,
+                (
+                    mem_id,
+                    channel_id,
+                    user_id,
+                    scrubbed,
+                    tokens_str,
+                    bounded_strength,
+                    ts,
+                    ts,
+                    expires_at,
+                    src_msg_id,
+                ),
+            )
+            evicted_ids = self._enforce_memory_cap_ids()
+            self._conn.commit()
+            had_unlogged = self._unlogged_structural_dirty
+            self._mark_dirty()
         if persist:
-            self.save()
+            if had_unlogged:
+                self.compact()
+            else:
+                delta: dict[str, Any] = {
+                    "op": "insert",
+                    "id": mem_id,
+                    "channel_id": channel_id,
+                    "user_id": user_id,
+                    "content": scrubbed,
+                    "norm_tokens": tokens_str,
+                    "strength": bounded_strength,
+                    "access_count": 0,
+                    "created_at": ts,
+                    "updated_at": ts,
+                    "expires_at": expires_at,
+                    "source_message_id": src_msg_id,
+                }
+                if evicted_ids:
+                    delta["evicted_ids"] = evicted_ids
+                self._append_wal_frame(delta)
+                self._mark_wal_persisted()
+                if self._wal_frame_count >= self._wal_compact_threshold:
+                    self.compact()
+        else:
+            with self._state_lock:
+                self._unlogged_structural_dirty = True
         return mem_id
 
-    def _enforce_memory_cap(self) -> int:
+    def _enforce_memory_cap_ids(self) -> list[str]:
         """Deterministically evict oldest entries when exceeding ``_max_total_memories``."""
         cap = max(1, self._max_total_memories)
         total = self.count()
         excess = total - cap
         if excess <= 0:
-            return 0
+            return []
         evict_rows = self._conn.execute(
             """
             SELECT id FROM memories
@@ -564,7 +924,12 @@ class EncryptedMemoryStore:
             (excess,),
         ).fetchall()
         evict_ids = [str(r["id"]) for r in evict_rows]
-        return self._delete_ids(evict_ids)
+        self._delete_ids(evict_ids)
+        return evict_ids
+
+    def _enforce_memory_cap(self) -> int:
+        """Deterministically evict oldest entries when exceeding ``_max_total_memories``."""
+        return len(self._enforce_memory_cap_ids())
 
     def recall(
         self,
@@ -589,7 +954,7 @@ class EncryptedMemoryStore:
                        m.strength, m.created_at, m.updated_at,
                        bm25(memories_fts) AS raw_bm25
                 FROM memories_fts
-                JOIN memories m ON m.id = memories_fts.id
+                JOIN memories m ON m.rowid = memories_fts.rowid
                 WHERE memories_fts MATCH ?
                   AND m.channel_id = ?
                   AND (m.expires_at IS NULL OR m.expires_at > ?)
@@ -606,7 +971,7 @@ class EncryptedMemoryStore:
                        m.strength, m.created_at, m.updated_at,
                        bm25(memories_fts) AS raw_bm25
                 FROM memories_fts
-                JOIN memories m ON m.id = memories_fts.id
+                JOIN memories m ON m.rowid = memories_fts.rowid
                 WHERE memories_fts MATCH ?
                   AND m.channel_id = ?
                   AND (m.expires_at IS NULL OR m.expires_at > ?)
@@ -661,7 +1026,10 @@ class EncryptedMemoryStore:
                 ids,
             )
             self._conn.commit()
-            self._mark_dirty()
+            # Keep recall() fast (no per-read WAL fsync). access_count is
+            # best-effort in-RAM and flushed on compact()/sleep()/close().
+            with self._state_lock:
+                self._access_dirty = True
         return selected
 
     def format_recall_context(
@@ -778,7 +1146,10 @@ class EncryptedMemoryStore:
         self._conn.commit()
         self._mark_dirty()
         if persist:
-            self.save()
+            self.compact()
+        else:
+            with self._state_lock:
+                self._unlogged_structural_dirty = True
         return {
             "pruned_expired": pruned_expired,
             "merged": merged_count,
@@ -848,36 +1219,99 @@ class EncryptedMemoryStore:
         *,
         channel_id: str | None = None,
         persist: bool = True,
+        compact_now: bool = False,
     ) -> int:
         """Delete memories belonging to ``user_id`` (optionally scoped to one channel)."""
-        if channel_id is not None:
-            raw_rows = self._conn.execute(
-                "SELECT id FROM memories WHERE user_id = ? AND channel_id = ?",
-                (user_id, channel_id),
-            ).fetchall()
-        else:
-            raw_rows = self._conn.execute(
-                "SELECT id FROM memories WHERE user_id = ?",
-                (user_id,),
-            ).fetchall()
-        ids = [str(r["id"]) for r in raw_rows]
-        deleted = self._delete_ids(ids)
-        self._conn.commit()
+        with self._state_lock:
+            if channel_id is not None:
+                raw_rows = self._conn.execute(
+                    "SELECT id FROM memories WHERE user_id = ? AND channel_id = ?",
+                    (user_id, channel_id),
+                ).fetchall()
+            else:
+                raw_rows = self._conn.execute(
+                    "SELECT id FROM memories WHERE user_id = ?",
+                    (user_id,),
+                ).fetchall()
+            ids = [str(r["id"]) for r in raw_rows]
+            deleted = self._delete_ids(ids)
+            self._conn.commit()
+            had_unlogged = self._unlogged_structural_dirty
+            if deleted:
+                self._mark_dirty()
         if deleted:
-            self._mark_dirty()
             if persist:
-                self.save()
+                if compact_now:
+                    with self._state_lock:
+                        self._conn.execute(
+                            "INSERT INTO memories_fts(memories_fts) VALUES('optimize')"
+                        )
+                        self._conn.commit()
+                        self._conn.execute("VACUUM")
+                    self.compact()
+                elif had_unlogged:
+                    self.compact()
+                else:
+                    self._append_wal_frame({"op": "delete_ids", "ids": ids})
+                    self._mark_wal_persisted()
+                    if self._wal_frame_count >= self._wal_compact_threshold:
+                        self.compact()
+            else:
+                with self._state_lock:
+                    self._unlogged_structural_dirty = True
+        return deleted
+
+    def delete_by_source_message_ids(
+        self, message_ids: list[str], *, persist: bool = True
+    ) -> int:
+        """Delete memories derived from deleted or expired source message IDs."""
+        norm = [str(m).strip().lower() for m in message_ids if str(m).strip()]
+        if not norm:
+            return 0
+        placeholders = ",".join("?" for _ in norm)
+        with self._state_lock:
+            rows = self._conn.execute(
+                f"SELECT id FROM memories WHERE lower(source_message_id) IN ({placeholders})",  # noqa: S608
+                norm,
+            ).fetchall()
+            ids = [str(r["id"]) for r in rows]
+            deleted = self._delete_ids(ids)
+            self._conn.commit()
+            if deleted:
+                self._mark_dirty()
+                if persist:
+                    self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                    self._conn.commit()
+                    self._conn.execute("VACUUM")
+                else:
+                    self._unlogged_structural_dirty = True
+        if deleted and persist:
+            self.compact()
         return deleted
 
     def purge_banned_user(self, user_id: str, *, persist: bool = True) -> int:
-        """Purge ALL memories for a banned user across every channel."""
-        return self.forget_user_memories(user_id, channel_id=None, persist=persist)
+        """Purge ALL memories for a banned user across every channel.
+
+        When ``persist=True``, optimizes FTS5 segments, runs ``VACUUM``, and
+        immediately compacts into ``.mem.enc`` while unlinking ``.wal.enc`` so
+        prior encrypted ``insert`` frames and SQLite freelist pages for the
+        banned user are physically removed right away.
+        """
+        deleted = self.forget_user_memories(user_id, channel_id=None, persist=False)
+        if persist:
+            if deleted:
+                with self._state_lock:
+                    self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
+                    self._conn.commit()
+                    self._conn.execute("VACUUM")
+            if deleted or self.is_dirty or self._wal_frame_count > 0 or self._wal_path.exists():
+                self.compact()
+        return deleted
 
     def _delete_ids(self, ids: list[str]) -> int:
         if not ids:
             return 0
         id_tuples = [(mid,) for mid in ids]
-        self._conn.executemany("DELETE FROM memories_fts WHERE id = ?", id_tuples)
         self._conn.executemany("DELETE FROM memories WHERE id = ?", id_tuples)
         return len(ids)
 

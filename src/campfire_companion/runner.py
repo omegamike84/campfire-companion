@@ -17,7 +17,12 @@ from campfire_sdk.bot import BotContext, CampfireBot
 from campfire_sdk.client import CampfireClient
 from campfire_sdk.models import BotCommandInvocation, CommandOption, DecryptedMessage
 
-from campfire_companion.actions import ActionValidationError, ValidatedAction, extract_fenced_action
+from campfire_companion.actions import (
+    ActionValidationError,
+    ValidatedAction,
+    extract_fenced_action,
+    neutralize_mass_mentions,
+)
 from campfire_companion.gates import build_system_prompt, wrap_untrusted_text
 from campfire_companion.guardrails import Guardrails, InvocationMode
 from campfire_companion.memory import MAX_VIEW_RESPONSE_BYTES, EncryptedMemoryStore, scrub_secrets
@@ -200,6 +205,7 @@ class CompanionRunner:
         self._register_handlers()
         self._stop_event = asyncio.Event()
         self._reminder_tasks: set[asyncio.Task[None]] = set()
+        self._reminder_owners: dict[asyncio.Task[None], str] = {}
         self._prompt_tasks: set[asyncio.Task[None]] = set()
         self._prompt_semaphore = asyncio.Semaphore(self.max_concurrent_prompts)
         self._channel_locks: dict[str, asyncio.Lock] = {}
@@ -254,7 +260,13 @@ class CompanionRunner:
 
         @self.bot.command("forget", "Delete all memories this companion saved for you here")
         async def _cmd_forget(ctx: BotContext, inv: BotCommandInvocation) -> None:
-            removed = self.memory.forget_user_memories(inv.author_id, channel_id=ctx.channel_id)
+            removed = await asyncio.to_thread(
+                self.memory.forget_user_memories,
+                inv.author_id,
+                channel_id=ctx.channel_id,
+                persist=True,
+                compact_now=True,
+            )
             noun = "entry" if removed == 1 else "entries"
             await ctx.reply(
                 f"Forgot {removed} memory {noun} for you in this channel.",
@@ -278,6 +290,7 @@ class CompanionRunner:
                 prompt=body,
                 is_command=False,
                 remember_input=True,
+                source_message_id=msg.id,
             )
 
     # ------------------------------------------------------------------
@@ -376,14 +389,21 @@ class CompanionRunner:
                     self.memory.view_user_memories(user_id, max_bytes=MAX_VIEW_RESPONSE_BYTES)
                 )
             elif action == "forget":
-                deleted = self.memory.forget_user_memories(user_id, channel_id=None, persist=False)
-                if deleted:
-                    await self.memory.save_async()
+                deleted = await asyncio.to_thread(
+                    self.memory.forget_user_memories,
+                    user_id,
+                    channel_id=None,
+                    persist=True,
+                    compact_now=True,
+                )
                 response_json = {"user_id": user_id, "deleted": deleted, "action": "forget"}
             elif action == "ban_purge":
-                deleted = self.memory.purge_banned_user(user_id, persist=False)
-                if deleted:
-                    await self.memory.save_async()
+                self.cancel_user_reminders(user_id)
+                deleted = await asyncio.to_thread(
+                    self.memory.purge_banned_user,
+                    user_id,
+                    persist=True,
+                )
                 response_json = {"user_id": user_id, "deleted": deleted, "action": "ban_purge"}
             else:
                 logger.warning("Ignoring unknown memory request action: %s", action)
@@ -453,6 +473,7 @@ class CompanionRunner:
         prompt: str,
         is_command: bool,
         remember_input: bool,
+        source_message_id: str | None = None,
     ) -> asyncio.Task[None]:
         task = asyncio.create_task(
             self._run_prompt_bounded(
@@ -461,6 +482,7 @@ class CompanionRunner:
                 prompt=prompt,
                 is_command=is_command,
                 remember_input=remember_input,
+                source_message_id=source_message_id,
             )
         )
         self._prompt_tasks.add(task)
@@ -478,6 +500,7 @@ class CompanionRunner:
         prompt: str,
         is_command: bool,
         remember_input: bool,
+        source_message_id: str | None = None,
     ) -> None:
         """Acquire per-channel lock BEFORE global semaphore to avoid head-of-line starvation."""
         try:
@@ -490,6 +513,7 @@ class CompanionRunner:
                     prompt=prompt,
                     is_command=is_command,
                     remember_input=remember_input,
+                    source_message_id=source_message_id,
                 )
         except asyncio.CancelledError:
             raise
@@ -499,6 +523,25 @@ class CompanionRunner:
                 ctx.channel_id,
                 type(exc).__name__,
             )
+
+    def cancel_user_reminders(self, user_id: str) -> int:
+        """Cancel and remove all pending reminder tasks owned by ``user_id``."""
+        owner = str(user_id).strip().lower()
+        if not owner:
+            return 0
+        to_cancel = [
+            task
+            for task, task_owner in list(self._reminder_owners.items())
+            if task_owner == owner
+        ]
+        cancelled = 0
+        for task in to_cancel:
+            self._reminder_owners.pop(task, None)
+            self._reminder_tasks.discard(task)
+            if not task.done():
+                task.cancel()
+                cancelled += 1
+        return cancelled
 
     async def handle_event(self, event: dict[str, Any], *, wait_for_prompts: bool = True) -> None:
         """Handle both Wave 1 AI memory WS events and standard CampfireBot events.
@@ -514,6 +557,8 @@ class CompanionRunner:
                 return
             req_id = str(payload.get("request_id") or payload.get("id") or "")
             user_id = str(payload.get("user_id", ""))
+            if event_type == "ai_memory_purge" and user_id:
+                self.cancel_user_reminders(user_id)
             default_action = {
                 "ai_memory_request": "view",
                 "ai_memory_forget": "forget",
@@ -523,6 +568,51 @@ class CompanionRunner:
             if req_id and user_id:
                 await self._fulfill_memory_event(request_id=req_id, action=action, user_id=user_id)
             return
+
+        if isinstance(payload, dict) and event_type == "retention_updated":
+            ch_id = str(payload.get("channel_id") or "").strip().lower()
+            mode = str(payload.get("retention_mode") or "")
+            ttl = payload.get("disappearing_ttl_seconds")
+            ephemeral_set = getattr(self, "_ephemeral_channels", None)
+            if ephemeral_set is None:
+                ephemeral_set = set()
+                self._ephemeral_channels = ephemeral_set
+            if ch_id:
+                if mode in ("disappearing", "delete_on_delivery") or (
+                    isinstance(ttl, int) and ttl > 0
+                ):
+                    ephemeral_set.add(ch_id)
+                else:
+                    ephemeral_set.discard(ch_id)
+            return
+
+        if isinstance(payload, dict) and event_type in ("message_deleted", "messages_expired"):
+            raw_ids: list[str] = []
+            if isinstance(payload.get("message_id"), str):
+                raw_ids.append(payload["message_id"])
+            if isinstance(payload.get("id"), str):
+                raw_ids.append(payload["id"])
+            if isinstance(payload.get("message_ids"), list):
+                raw_ids.extend(str(m) for m in payload["message_ids"] if m)
+            if raw_ids:
+                await asyncio.to_thread(
+                    self.memory.delete_by_source_message_ids, raw_ids, persist=True
+                )
+            return
+
+        if isinstance(payload, dict) and (
+            event_type == "member_banned"
+            or (
+                event_type == "member_updated"
+                and (payload.get("is_banned") is True or payload.get("action") == "ban")
+            )
+        ):
+            banned_user_id = str(payload.get("user_id") or "")
+            if banned_user_id:
+                self.cancel_user_reminders(banned_user_id)
+                await asyncio.to_thread(
+                    self.memory.purge_banned_user, banned_user_id, persist=True
+                )
 
         if not wait_for_prompts:
             await self.bot.handle_event(event)
@@ -545,6 +635,7 @@ class CompanionRunner:
         prompt: str,
         is_command: bool,
         remember_input: bool,
+        source_message_id: str | None = None,
     ) -> None:
         if not self.config.enabled:
             return
@@ -564,18 +655,18 @@ class CompanionRunner:
             cleaned_prompt = prompt.strip()
         cleaned_prompt = scrub_secrets(cleaned_prompt)
 
-        if remember_input and self.config.memory_enabled:
-            try:
-                self.memory.remember(
+        ephemeral_set = getattr(self, "_ephemeral_channels", set())
+        is_ephemeral = ctx.channel_id.strip().lower() in ephemeral_set
+        if remember_input and self.config.memory_enabled and not is_ephemeral:
+            with contextlib.suppress(ValueError):
+                await asyncio.to_thread(
+                    self.memory.remember,
                     channel_id=ctx.channel_id,
                     user_id=user_id,
                     content=cleaned_prompt,
-                    persist=False,
+                    source_message_id=source_message_id,
+                    persist=True,
                 )
-            except ValueError:
-                pass
-            else:
-                self._schedule_memory_save()
 
         # Build deterministic 3-Gate system prompt + isolated untrusted recall context
         three_gate = build_system_prompt(
@@ -635,14 +726,19 @@ class CompanionRunner:
             action = None
 
         if action is not None:
-            await self._execute_declarative_action(ctx, action)
+            await self._execute_declarative_action(ctx, action, user_id=user_id)
 
         if cleaned_text:
-            await ctx.reply(cleaned_text, quote=True)
+            await ctx.reply(neutralize_mass_mentions(cleaned_text), quote=True)
         elif action is None:
             await ctx.reply("I didn't generate a response for that request.", quote=True)
 
-    async def _execute_declarative_action(self, ctx: BotContext, action: ValidatedAction) -> None:
+    async def _execute_declarative_action(
+        self,
+        ctx: BotContext,
+        action: ValidatedAction,
+        user_id: str = "",
+    ) -> None:
         if action.action == "toy_event" and action.toy_event is not None:
             await ctx.send_toy_event(action.toy_event, quote=True)
             return
@@ -651,14 +747,24 @@ class CompanionRunner:
                 logger.warning("Skipping reminder: max pending reminders reached")
                 return
             delay = int(action.payload["delay_seconds"])
-            reminder_text = scrub_secrets(str(action.payload["text"]))
+            reminder_text = neutralize_mass_mentions(scrub_secrets(str(action.payload["text"])))
             task = asyncio.create_task(self._deliver_reminder(ctx, delay, reminder_text))
             self._reminder_tasks.add(task)
-            task.add_done_callback(self._reminder_tasks.discard)
+            owner = str(user_id).strip().lower()
+            if owner:
+                self._reminder_owners[task] = owner
+
+            def _cleanup_reminder(done_task: asyncio.Task[None]) -> None:
+                self._reminder_tasks.discard(done_task)
+                self._reminder_owners.pop(done_task, None)
+
+            task.add_done_callback(_cleanup_reminder)
             return
         if action.action == "create_poll":
-            q = scrub_secrets(str(action.payload["question"]))
-            opts = [scrub_secrets(str(o)) for o in action.payload["options"]]
+            q = neutralize_mass_mentions(scrub_secrets(str(action.payload["question"])))
+            opts = [
+                neutralize_mass_mentions(scrub_secrets(str(o))) for o in action.payload["options"]
+            ]
             opts_text = "\n".join(f"- {o}" for o in opts)
             await ctx.reply(f"Suggested poll: **{q}**\n{opts_text}", quote=True)
             return
@@ -666,7 +772,7 @@ class CompanionRunner:
             max_msgs = int(action.payload["max_messages"])
             msgs = await self.client.list_messages(ctx.channel_id, limit=max_msgs)
             lines = [
-                f"- {scrub_secrets(m.envelope.body[:120])}"
+                f"- {neutralize_mass_mentions(scrub_secrets(m.envelope.body[:120]))}"
                 for m in msgs
                 if m.signature_valid is True and m.envelope.body
             ]
@@ -680,7 +786,7 @@ class CompanionRunner:
         except TimeoutError:
             if not self.config.enabled:
                 return
-            await ctx.reply(f"Reminder: {text}", quote=True)
+            await ctx.reply(f"Reminder: {neutralize_mass_mentions(text)}", quote=True)
 
     # ------------------------------------------------------------------
     # Lifecycle & Background Loops
@@ -724,7 +830,7 @@ class CompanionRunner:
                 return
             except TimeoutError:
                 try:
-                    stats = self.memory.sleep(persist=False)
+                    stats = await asyncio.to_thread(self.memory.sleep, persist=False)
                     await self.memory.save_async()
                     logger.info("Memory sleep consolidation: %s", stats)
                 except Exception as exc:

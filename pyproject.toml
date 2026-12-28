@@ -9,8 +9,8 @@ description = "Opt-in BYOK AI agent sidecar engine for Campfire (zero-plaintext,
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.12"
-dependencies = [
-    "campfire-sdk>=0.1.0",
+    dependencies = [
+    "campfire-sdk>=0.16.5",
     "cryptography>=44.0.0",
     "httpx>=0.28.0",
     "websockets>=14.0",
