@@ -96,7 +96,16 @@ def _load_or_generate_encrypted_bot_keys(base: Path, memory_key: bytes) -> BotKe
             ),
         )
 
-    keys = load_or_generate_bot_keys(legacy_path)
+    if legacy_path.exists():
+        keys = load_or_generate_bot_keys(legacy_path)
+    else:
+        from uuid import uuid4
+
+        keys = BotKeyBundle(
+            device_id=str(uuid4()),
+            sig_keypair=sdk_crypto.sig_keygen(),
+            kem_keypair=sdk_crypto.kem_keygen(),
+        )
     payload = json.dumps(
         {
             "device_id": keys.device_id,

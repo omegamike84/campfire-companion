@@ -1279,15 +1279,14 @@ class EncryptedMemoryStore:
             self._conn.commit()
             if deleted:
                 self._mark_dirty()
-            if persist:
-                with self._state_lock:
+                if persist:
                     self._conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('optimize')")
                     self._conn.commit()
                     self._conn.execute("VACUUM")
-                self.compact()
-            else:
-                with self._state_lock:
+                else:
                     self._unlogged_structural_dirty = True
+        if deleted and persist:
+            self.compact()
         return deleted
 
     def purge_banned_user(self, user_id: str, *, persist: bool = True) -> int:
