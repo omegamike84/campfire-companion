@@ -624,8 +624,9 @@ async def test_ws_prompt_dispatch_semaphore_ordering_and_shutdown_cancel(
 
         await asyncio.wait_for(runner.run(), timeout=3.0)
         assert len(runner._prompt_tasks) == 0
-        # Final shutdown flush wrote .mem.enc despite 60s debounce
-        assert mem_path.exists()
+        # Note was durably persisted immediately via O(delta) .wal.enc despite 60s debounce
+        wal_path = mem_path.with_name(f"{mem_path.name}.wal.enc")
+        assert wal_path.exists() or mem_path.exists()
         reopened = EncryptedMemoryStore(mem_path, mem_key)
         try:
             hits = reopened.recall("SHUTDOWN_UNFLUSHED_NOTE", channel_id=ch1, user_id=alice_id)

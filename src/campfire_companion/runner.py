@@ -260,7 +260,13 @@ class CompanionRunner:
 
         @self.bot.command("forget", "Delete all memories this companion saved for you here")
         async def _cmd_forget(ctx: BotContext, inv: BotCommandInvocation) -> None:
-            removed = self.memory.forget_user_memories(inv.author_id, channel_id=ctx.channel_id)
+            removed = await asyncio.to_thread(
+                self.memory.forget_user_memories,
+                inv.author_id,
+                channel_id=ctx.channel_id,
+                persist=True,
+                compact_now=True,
+            )
             noun = "entry" if removed == 1 else "entries"
             await ctx.reply(
                 f"Forgot {removed} memory {noun} for you in this channel.",
@@ -284,6 +290,7 @@ class CompanionRunner:
                 prompt=body,
                 is_command=False,
                 remember_input=True,
+                source_message_id=msg.id,
             )
 
     # ------------------------------------------------------------------
@@ -382,15 +389,21 @@ class CompanionRunner:
                     self.memory.view_user_memories(user_id, max_bytes=MAX_VIEW_RESPONSE_BYTES)
                 )
             elif action == "forget":
-                deleted = self.memory.forget_user_memories(user_id, channel_id=None, persist=False)
-                if deleted:
-                    await self.memory.save_async()
+                deleted = await asyncio.to_thread(
+                    self.memory.forget_user_memories,
+                    user_id,
+                    channel_id=None,
+                    persist=True,
+                    compact_now=True,
+                )
                 response_json = {"user_id": user_id, "deleted": deleted, "action": "forget"}
             elif action == "ban_purge":
                 self.cancel_user_reminders(user_id)
-                deleted = self.memory.purge_banned_user(user_id, persist=False)
-                if deleted:
-                    await self.memory.save_async()
+                deleted = await asyncio.to_thread(
+                    self.memory.purge_banned_user,
+                    user_id,
+                    persist=True,
+                )
                 response_json = {"user_id": user_id, "deleted": deleted, "action": "ban_purge"}
             else:
                 logger.warning("Ignoring unknown memory request action: %s", action)
@@ -460,6 +473,7 @@ class CompanionRunner:
         prompt: str,
         is_command: bool,
         remember_input: bool,
+        source_message_id: str | None = None,
     ) -> asyncio.Task[None]:
         task = asyncio.create_task(
             self._run_prompt_bounded(
@@ -468,6 +482,7 @@ class CompanionRunner:
                 prompt=prompt,
                 is_command=is_command,
                 remember_input=remember_input,
+                source_message_id=source_message_id,
             )
         )
         self._prompt_tasks.add(task)
@@ -485,6 +500,7 @@ class CompanionRunner:
         prompt: str,
         is_command: bool,
         remember_input: bool,
+        source_message_id: str | None = None,
     ) -> None:
         """Acquire per-channel lock BEFORE global semaphore to avoid head-of-line starvation."""
         try:
@@ -497,6 +513,7 @@ class CompanionRunner:
                     prompt=prompt,
                     is_command=is_command,
                     remember_input=remember_input,
+                    source_message_id=source_message_id,
                 )
         except asyncio.CancelledError:
             raise
@@ -552,6 +569,37 @@ class CompanionRunner:
                 await self._fulfill_memory_event(request_id=req_id, action=action, user_id=user_id)
             return
 
+        if isinstance(payload, dict) and event_type == "retention_updated":
+            ch_id = str(payload.get("channel_id") or "").strip().lower()
+            mode = str(payload.get("retention_mode") or "")
+            ttl = payload.get("disappearing_ttl_seconds")
+            ephemeral_set = getattr(self, "_ephemeral_channels", None)
+            if ephemeral_set is None:
+                ephemeral_set = set()
+                self._ephemeral_channels = ephemeral_set
+            if ch_id:
+                if mode in ("disappearing", "delete_on_delivery") or (
+                    isinstance(ttl, int) and ttl > 0
+                ):
+                    ephemeral_set.add(ch_id)
+                else:
+                    ephemeral_set.discard(ch_id)
+            return
+
+        if isinstance(payload, dict) and event_type in ("message_deleted", "messages_expired"):
+            raw_ids: list[str] = []
+            if isinstance(payload.get("message_id"), str):
+                raw_ids.append(payload["message_id"])
+            if isinstance(payload.get("id"), str):
+                raw_ids.append(payload["id"])
+            if isinstance(payload.get("message_ids"), list):
+                raw_ids.extend(str(m) for m in payload["message_ids"] if m)
+            if raw_ids:
+                await asyncio.to_thread(
+                    self.memory.delete_by_source_message_ids, raw_ids, persist=True
+                )
+            return
+
         if isinstance(payload, dict) and (
             event_type == "member_banned"
             or (
@@ -562,9 +610,9 @@ class CompanionRunner:
             banned_user_id = str(payload.get("user_id") or "")
             if banned_user_id:
                 self.cancel_user_reminders(banned_user_id)
-                deleted = self.memory.purge_banned_user(banned_user_id, persist=False)
-                if deleted > 0:
-                    self._schedule_memory_save()
+                await asyncio.to_thread(
+                    self.memory.purge_banned_user, banned_user_id, persist=True
+                )
 
         if not wait_for_prompts:
             await self.bot.handle_event(event)
@@ -587,6 +635,7 @@ class CompanionRunner:
         prompt: str,
         is_command: bool,
         remember_input: bool,
+        source_message_id: str | None = None,
     ) -> None:
         if not self.config.enabled:
             return
@@ -606,18 +655,18 @@ class CompanionRunner:
             cleaned_prompt = prompt.strip()
         cleaned_prompt = scrub_secrets(cleaned_prompt)
 
-        if remember_input and self.config.memory_enabled:
-            try:
-                self.memory.remember(
+        ephemeral_set = getattr(self, "_ephemeral_channels", set())
+        is_ephemeral = ctx.channel_id.strip().lower() in ephemeral_set
+        if remember_input and self.config.memory_enabled and not is_ephemeral:
+            with contextlib.suppress(ValueError):
+                await asyncio.to_thread(
+                    self.memory.remember,
                     channel_id=ctx.channel_id,
                     user_id=user_id,
                     content=cleaned_prompt,
-                    persist=False,
+                    source_message_id=source_message_id,
+                    persist=True,
                 )
-            except ValueError:
-                pass
-            else:
-                self._schedule_memory_save()
 
         # Build deterministic 3-Gate system prompt + isolated untrusted recall context
         three_gate = build_system_prompt(

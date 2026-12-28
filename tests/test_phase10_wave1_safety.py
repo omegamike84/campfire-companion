@@ -297,11 +297,12 @@ async def test_cancel_user_reminders_on_member_banned_and_preserves_others(tmp_p
     assert len(runner._reminder_tasks) == 1
     assert list(runner._reminder_owners.values()) == [bob_id.lower()]
 
-    # Exact user_id ban purges Alice's memories and schedules a debounced save.
+    # Exact user_id ban immediately purges, optimizes FTS5, VACUUMs, and compacts (not dirty).
     await runner.handle_event({"type": "member_banned", "payload": {"user_id": alice_id}})
     assert mem.view_user_memories(alice_id)["count"] == 0
     assert mem.view_user_memories(bob_id)["count"] == 1
-    assert runner._save_task is not None
+    assert not mem.is_dirty
+    assert not mem._wal_path.exists()
 
     # Clean up remaining tasks.
     assert runner.cancel_user_reminders(bob_id) == 1
@@ -349,7 +350,8 @@ async def test_member_updated_ban_cancels_reminders_and_purges_memories(
     assert list(runner._reminder_owners.values()) == [other_id]
     assert mem.view_user_memories(banned_id)["count"] == 0
     assert mem.view_user_memories(other_id)["count"] == 1
-    assert runner._save_task is not None
+    assert not mem.is_dirty
+    assert not mem._wal_path.exists()
 
     runner.cancel_user_reminders(other_id)
     await asyncio.sleep(0)

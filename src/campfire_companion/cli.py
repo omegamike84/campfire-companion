@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -15,9 +16,20 @@ import signal
 import sys
 from pathlib import Path
 
-from campfire_sdk.client import CampfireClient, TofuPinStore, load_or_generate_bot_keys
+from campfire_sdk import crypto as sdk_crypto
+from campfire_sdk.client import (
+    BotKeyBundle,
+    CampfireClient,
+    TofuPinStore,
+    load_or_generate_bot_keys,
+)
+from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-from campfire_companion.memory import EncryptedMemoryStore, load_or_create_memory_key
+from campfire_companion.memory import (
+    EncryptedMemoryStore,
+    _atomic_write_private,
+    load_or_create_memory_key,
+)
 from campfire_companion.providers import ProviderConfig, test_handshake
 from campfire_companion.runner import CompanionRunner, CompanionRuntimeConfig
 from campfire_companion.ssrf import parse_ollama_allowlist
@@ -52,12 +64,74 @@ def _data_dir(args: argparse.Namespace) -> Path:
     )
 
 
+_BOT_KEYS_MAGIC = b"CFBK1\x00\x00\x00"
+
+
+def _derive_bot_keys_aes_key(memory_key: bytes) -> bytes:
+    return hashlib.sha384(b"campfire-companion-bot-keys-v1|" + memory_key).digest()[:32]
+
+
+def _load_or_generate_encrypted_bot_keys(base: Path, memory_key: bytes) -> BotKeyBundle:
+    """Persist bot PQ private keys strictly AES-256-GCM encrypted in ``bot_keys.json.enc``."""
+    enc_path = base / "bot_keys.json.enc"
+    legacy_path = base / "bot_keys.json"
+    aesgcm = AESGCM(_derive_bot_keys_aes_key(memory_key))
+
+    if enc_path.exists():
+        blob = enc_path.read_bytes()
+        if len(blob) < len(_BOT_KEYS_MAGIC) + 12 + 16 or not blob.startswith(_BOT_KEYS_MAGIC):
+            raise RuntimeError("Encrypted bot_keys.json.enc header is invalid")
+        nonce = blob[len(_BOT_KEYS_MAGIC) : len(_BOT_KEYS_MAGIC) + 12]
+        ct = blob[len(_BOT_KEYS_MAGIC) + 12 :]
+        data = json.loads(aesgcm.decrypt(nonce, ct, _BOT_KEYS_MAGIC).decode("utf-8"))
+        return BotKeyBundle(
+            device_id=str(data["device_id"]),
+            sig_keypair=sdk_crypto.SigKeypair(
+                public_key=sdk_crypto.b64_decode(str(data["ik_sig_pub"])),
+                private_key=sdk_crypto.b64_decode(str(data["ik_sig_priv"])),
+            ),
+            kem_keypair=sdk_crypto.KemKeypair(
+                public_key=sdk_crypto.b64_decode(str(data["dk_kem_pub"])),
+                private_key=sdk_crypto.b64_decode(str(data["dk_kem_priv"])),
+            ),
+        )
+
+    keys = load_or_generate_bot_keys(legacy_path)
+    payload = json.dumps(
+        {
+            "device_id": keys.device_id,
+            "ik_sig_pub": sdk_crypto.b64_encode(keys.sig_keypair.public_key),
+            "ik_sig_priv": sdk_crypto.b64_encode(keys.sig_keypair.private_key),
+            "dk_kem_pub": sdk_crypto.b64_encode(keys.kem_keypair.public_key),
+            "dk_kem_priv": sdk_crypto.b64_encode(keys.kem_keypair.private_key),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    nonce = os.urandom(12)
+    ct = aesgcm.encrypt(nonce, payload, _BOT_KEYS_MAGIC)
+    _atomic_write_private(enc_path, _BOT_KEYS_MAGIC + nonce + ct)
+    legacy_path.unlink(missing_ok=True)
+    return keys
+
+
+def _is_dev_mode() -> bool:
+    return os.environ.get("CAMPFIRE_DEV_MODE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _open_memory(args: argparse.Namespace) -> EncryptedMemoryStore:
     base = _data_dir(args)
     mem_path = base / "companion.mem.enc"
     key_path = base / "memory.key"
-    env_val = _read_secret_env_or_file("CAMPFIRE_COMPANION_MEMORY_KEY") or None
-    key = load_or_create_memory_key(key_path, env_value=env_val)
+    env_val = (
+        _read_secret_env_or_file("CAMPFIRE_COMPANION_MEMORY_KEY")
+        or _read_secret_env_or_file("CAMPFIRE_COMPANION_MEMORY_KEY_B64")
+        or None
+    )
+    key = load_or_create_memory_key(
+        key_path,
+        env_value=env_val,
+        allow_local_keyfile=_is_dev_mode(),
+    )
     return EncryptedMemoryStore(mem_path, key)
 
 
@@ -73,11 +147,11 @@ async def _cmd_run(args: argparse.Namespace) -> int:
 
     base = _data_dir(args)
     base.mkdir(parents=True, exist_ok=True)
-    keys = load_or_generate_bot_keys(base / "bot_keys.json")
+    memory = _open_memory(args)
+    keys = _load_or_generate_encrypted_bot_keys(base, memory._key)
     tofu = TofuPinStore(base / "tofu_pins.json")
     ollama_allowlist = parse_ollama_allowlist(os.environ.get("CAMPFIRE_OLLAMA_ALLOWLIST", ""))
 
-    memory = _open_memory(args)
     client = CampfireClient(
         server_url,
         bot_token=bot_token,
